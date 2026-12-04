@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 import verify_common as vc
 
@@ -265,6 +266,31 @@ class SelfTest:
         self.expect_error("mixin 注册  指向不存在类被捕获", "mixin 注册", self.run_verify())
         self.restore(self.mixins_json)
 
+    def scenario_unreobf_jar(self) -> None:
+        """场景 6：伪造一个「未经 reobf」的 jar，应被产物字节码门禁捕获。
+
+        背景（2026-11-29 实锤）：ForgeGradle 6 的 `jar` 产出未重映射的 class
+        （仍是 official 方法名），生产运行 SRG jar → NoSuchMethodError 崩溃；
+        dev 环境跑 official 映射反而看不出问题。此门禁是唯一的自动化防线。
+        """
+        libs = vc.FORGE_1201_LIBS_DIR
+        if not os.path.isdir(libs):
+            raise Missing(f"未找到 1.20.1 构建产物目录（需先构建一次）：{libs}")
+        fake = os.path.join(libs, "verify_selftest_unreobf.jar")
+        # 造一个含 mod class 但**无 SRG 名**的最小 jar
+        try:
+            with zipfile.ZipFile(fake, "w") as zf:
+                zf.writestr("com/enchantedoutlines/mod/Fake.class",
+                            b"CAFEBABE placeholder without any SRG name")
+        except OSError as exc:
+            raise Missing(f"无法创建伪造 jar：{exc}") from exc
+        try:
+            self.expect_error("1.20.1 产物门禁 未 reobf 的 jar 被捕获",
+                              "1.20.1 产物门禁", self.run_verify())
+        finally:
+            if os.path.exists(fake):
+                os.remove(fake)
+
     # ---------- 编排 ----------
 
     def run(self) -> int:
@@ -278,6 +304,7 @@ class SelfTest:
             self.scenario_luma()
             self.scenario_lang_key()
             self.scenario_mixins_json()
+            self.scenario_unreobf_jar()
         except Missing as exc:
             self.results.append((f"注入失败：{exc}", False, "-"))
         finally:

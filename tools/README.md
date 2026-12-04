@@ -34,6 +34,8 @@ Linux/macOS 直接 `python tools/verify.py ...`。
 | rules | `mixins.json` 与 mixin 目录双向一致 | error / warn | — |
 | rules | 铁律 8 引用的验证工具必须存在 | error | 铁律 8 |
 | i18n | 配置行键 + tooltip 在 zh_cn/en_us 齐备、两语言键集一致、动态键存在 | error | 配置界面语言键必须同步 |
+| forge | Forge 1.20.1 独立构建的 `compileJava` 必须 BUILD SUCCESSFUL（根构建通过**不代表**它通过） | error | 构建与测试 |
+| forge | 1.20.1 部署 jar 的字节码必须含 SRG 名（`m_数字_`）—— 未 reobf 的 jar 在生产会 `NoSuchMethodError` 崩溃，而 dev 环境跑 official 映射看不出问题 | error | 部署产物可重映射 |
 
 设计原则：**确凿的架构违规阻塞（error），启发式提示只告警（warn）** ——
 不让噪音淹没真问题。`缓存登记` 的已知豁免项（如反射 `Method` 缓存）会在报告里

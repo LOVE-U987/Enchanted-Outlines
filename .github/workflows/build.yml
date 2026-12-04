@@ -28,3 +28,40 @@ jobs:
 
       - name: Build with Gradle
         run: ./gradlew build
+
+  # 1.20.1 Forge 是独立构建（ForgeGradle 6 + Gradle 8.8 + Java 17），与上方 1.21.1 构建互不影响。
+  build-forge-1_20_1:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: forge-1.20.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      # TaCZ 是编译期依赖(运行时由玩家环境提供,jar 不入库 —— 见 compat-libs/README.md)。
+      # 缺失时 compileJava 会因找不到 com.tacz.* 类而失败。
+      - name: Fetch TaCZ compile-only dependency
+        run: |
+          mkdir -p compat-libs
+          curl -sL --retry 3 -o compat-libs/tacz-forge-1.20.1-1.2.0-hotfix.jar \
+            https://cdn.modrinth.com/data/SzzJttH8/versions/4yAbMXbz/tacz-forge-1.20.1-1.2.0-hotfix.jar
+          test -s compat-libs/tacz-forge-1.20.1-1.2.0-hotfix.jar
+
+      - name: Build with Gradle
+        run: ./gradlew build

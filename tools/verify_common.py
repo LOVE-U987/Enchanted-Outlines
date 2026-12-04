@@ -36,6 +36,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JAVA_ROOT = os.path.join(ROOT, "src", "main", "java")
 #: 跨版本共享源码根（1.20.1 移植引入；由各版本构建共同引用）
 COMMON_JAVA_ROOT = os.path.join(ROOT, "common", "src", "main", "java")
+#: Forge 1.20.1 独立构建根（独立 Gradle 工程，不继承主线）
+FORGE_1201_ROOT = os.path.join(ROOT, "forge-1.20.1")
+#: Forge 1.20.1 源码根（该版本专属代码）
+FORGE_1201_JAVA_ROOT = os.path.join(FORGE_1201_ROOT, "src", "main", "java")
+#: Forge 1.20.1 构建产物目录（部署 jar 的字节码门禁扫描范围）
+FORGE_1201_LIBS_DIR = os.path.join(FORGE_1201_ROOT, "build", "libs")
 #: 全部 Java 源码根；铁律扫描默认覆盖这些根，避免共享代码成为检查盲区
 JAVA_ROOTS = (JAVA_ROOT, COMMON_JAVA_ROOT)
 #: 本模组 Java 包根
@@ -48,10 +54,12 @@ OUTLINE_DIR = os.path.join(MOD_ROOT, "outline")
 CONFIG_SCREEN = os.path.join(MOD_ROOT, "config", "EnchantedConfigScreen.java")
 #: 配置源码（markChanged → invalidateCache 铁律）
 CONFIG_JAVA = os.path.join(MOD_ROOT, "config", "Config.java")
-#: 语言文件目录
-LANG_DIR = os.path.join(ROOT, "src", "main", "resources", "assets",
+#: 跨版本共享资源根（着色器/语言；1.20.1 移植后从版本目录移入）
+COMMON_RESOURCES_DIR = os.path.join(ROOT, "common", "src", "main", "resources")
+#: 语言文件目录（共享资源）
+LANG_DIR = os.path.join(COMMON_RESOURCES_DIR, "assets",
                         "enchanted_outlines", "lang")
-#: 资源目录（mixins.json 等）
+#: 版本专属资源目录（mixins.json 等）
 RESOURCES_DIR = os.path.join(ROOT, "src", "main", "resources")
 #: tools 目录自身
 TOOLS_DIR = os.path.join(ROOT, "tools")

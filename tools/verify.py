@@ -15,7 +15,11 @@ Enchanted Outlines · VERIFY 自动化验证系统（主入口）。
    共 9 项检查（纹理读取、亮度归一化、批次闭合、缓存登记、临时诊断代码、
    mixin 注册、工具自洽）；
 3. <b>i18n</b>    配置与语言键 —— 配置界面每一行的中英键与 tooltip 必须齐全、
-   两语言键集必须完全一致、动态键（分类/取色模式）必须存在。
+   两语言键集必须完全一致、动态键（分类/取色模式）必须存在；
+4. <b>forge</b>  Forge 1.20.1 构建门禁 —— 1.20.1 是独立 Gradle 工程（根构建通过
+   **不代表**它通过），单列编译门禁；并检查已构建 jar 的字节码**必须含 SRG 名**
+   （`m_数字_`）—— 未 reobf 的 jar 在生产环境会 NoSuchMethodError 崩溃
+   （dev 环境跑 official 映射反而看不出问题）。
 
 分级约定：确凿的架构违规记 <b>error</b>（退出码 1，可用于 pre-commit/CI 阻塞）；
 启发式提示记 <b>warn</b>（不阻塞，避免噪音淹没真问题）。
@@ -31,6 +35,7 @@ import json
 import os
 import re
 import subprocess
+import zipfile
 import sys
 import time
 
@@ -443,6 +448,96 @@ def check_temp_diagnostics(reporter: vc.Reporter) -> None:
         reporter.ok("铁律 6", f"无 System.out/err 残留（扫描 {len(files)} 个源文件）")
 
 
+def check_forge_1201_compile(reporter: vc.Reporter, timeout: int) -> None:
+    """Forge 1.20.1 构建的编译门禁（独立 Gradle 工程）。
+
+    1.20.1 是独立构建（`forge-1.20.1/`，ForgeGradle 6），与根构建（ModDevGradle）
+    不共享任务图 —— 根构建编译通过**不代表** 1.20.1 侧通过（两边的映射、依赖、
+    API 面都不同）。故单列一项门禁。
+
+    :param reporter: 结论收集器
+    :param timeout: 超时秒数
+    """
+    wrapper = os.path.join(vc.FORGE_1201_ROOT, "gradlew.bat")
+    if not os.path.isfile(wrapper):
+        reporter.error("1.20.1 编译门禁",
+                       f"找不到 Forge 1.20.1 gradle wrapper: {wrapper}")
+        return
+    cmd = ["cmd", "/c", wrapper, "compileJava"] if os.name == "nt" else [wrapper, "compileJava"]
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            cmd, cwd=vc.FORGE_1201_ROOT, capture_output=True, timeout=timeout,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        reporter.error("1.20.1 编译门禁", f"gradlew compileJava 超时（>{timeout}s）")
+        return
+    except OSError as exc:
+        reporter.error("1.20.1 编译门禁", f"无法执行 gradle: {exc}")
+        return
+    elapsed = time.time() - started
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if "BUILD SUCCESSFUL" in output:
+        reporter.ok("1.20.1 编译门禁", f"compileJava 通过（{elapsed:.1f}s）")
+        return
+    reporter.error("1.20.1 编译门禁", f"compileJava 失败（{elapsed:.1f}s），关键输出如下：")
+    for line in _extract_error_lines(output):
+        reporter.error("1.20.1 编译门禁", "  " + line)
+
+
+def check_forge_1201_reobf(reporter: vc.Reporter) -> None:
+    """部署产物字节码门禁：Forge 1.20.1 的 jar 必须已重映射为 SRG 名。
+
+    背景（2026-11-29 实锤）：ForgeGradle 6 的 `jar` 任务产出**未重映射**的
+    class（仍是 official/mojmap 方法名），而生产运行的是 SRG 名的 Minecraft jar
+    → 运行时 `NoSuchMethodError` 崩在初始化期；开发环境跑 official 映射反而
+    完全正常 → 「dev 绿 / 生产炸」的机制性根因。
+    正确部署产物用 `reobfJar`（jar → reobfJar，整体重映射为 SRG 名）。
+
+    本检查扫描已构建的 jar：class 常量池里必须出现 SRG 名（形如 `m_12345_`），
+    否则判定为「未 reobf 的 jar」并报错。
+    """
+    libs = vc.FORGE_1201_LIBS_DIR
+    if not os.path.isdir(libs):
+        reporter.warn("1.20.1 产物门禁", f"未找到构建产物目录（跳过）：{libs}")
+        return
+    jars = sorted(f for f in os.listdir(libs)
+                  if f.endswith(".jar") and not f.endswith("-sources.jar"))
+    if not jars:
+        reporter.warn("1.20.1 产物门禁", f"未找到 jar 产物（跳过）：{libs}")
+        return
+    srg_re = re.compile(rb"m_\d+_")
+    checked = 0
+    for name in jars:
+        path = os.path.join(libs, name)
+        try:
+            with zipfile.ZipFile(path) as zf:
+                names = [n for n in zf.namelist()
+                         if n.startswith("com/enchantedoutlines/") and n.endswith(".class")]
+                if not names:
+                    continue
+                checked += 1
+                has_srg = False
+                for entry in names:
+                    data = zf.read(entry)
+                    if srg_re.search(data):
+                        has_srg = True
+                        break
+        except (OSError, zipfile.BadZipFile) as exc:
+            reporter.error("1.20.1 产物门禁", f"读取 jar 失败: {name}（{exc}）")
+            continue
+        if not has_srg:
+            reporter.error(
+                "1.20.1 产物门禁",
+                f"{name} 的 class 常量池里没有 SRG 名（m_数字_）→ 该 jar 未经 reobf，"
+                "生产环境会 NoSuchMethodError 崩溃；请用 `gradlew reobfJar` 构建",
+            )
+    if checked:
+        reporter.ok("1.20.1 产物门禁",
+                    f"{checked} 个 jar 的字节码均含 SRG 名（已 reobf，可部署）")
+
+
 def check_mixins_registration(reporter: vc.Reporter) -> None:
     """mixin 注册一致性：`*.mixins.json` 与 mixin 包目录双向对齐。
 
@@ -647,12 +742,15 @@ CHECKS: tuple[tuple[str, str, object], ...] = (
     ("rules", "铁律 6.9 描边厚度语义一致", check_thickness_semantics),
     ("rules", "铁律 8   验证工具自洽", check_required_tools),
     ("i18n", "配置 / 语言键一致性", check_lang_keys),
+    ("forge", "1.20.1 编译门禁", check_forge_1201_compile),
+    ("forge", "1.20.1 产物 reobf 门禁", check_forge_1201_reobf),
 )
 
 GROUP_TITLES = {
     "compile": "编译门禁",
     "rules": "渲染架构铁律静态扫描",
     "i18n": "配置与语言键一致性",
+    "forge": "Forge 1.20.1 构建门禁",
 }
 
 
@@ -701,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog="专项工具：check_png_format.py / check_texture_alpha.py / check_png_trns.py / analyze_screenshot.py",
     )
     parser.add_argument("--only", default="", metavar="组",
-                        help="只跑指定分组，逗号分隔（compile,rules,i18n）；默认全部")
+                        help="只跑指定分组，逗号分隔（compile,rules,i18n,forge）；默认全部")
     parser.add_argument("--no-compile", action="store_true", help="跳过 gradle 编译门禁")
     parser.add_argument("--json", action="store_true", help="输出 JSON（供 CI / 工具消费）")
     parser.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
@@ -740,6 +838,10 @@ def main(argv: list[str] | None = None) -> int:
     for group, title, fn in CHECKS:
         if args.no_compile and group == "compile":
             continue
+        # --no-compile 跳过**所有** gradle 编译门禁（含 1.20.1 侧），
+        # 但保留 1.20.1 产物字节码检查（只读 jar，不需要编译）。
+        if args.no_compile and fn is check_forge_1201_compile:
+            continue
         if selected and group not in selected:
             continue
         if group != current_group:
@@ -749,6 +851,8 @@ def main(argv: list[str] | None = None) -> int:
         if fn is check_compile:
             fn(reporter, os.path.join(vc.ROOT, "gradlew.bat" if os.name == "nt" else "gradlew"),
                args.timeout)
+        elif fn is check_forge_1201_compile:
+            fn(reporter, args.timeout)
         else:
             fn(reporter)
 
