@@ -40,8 +40,10 @@ repo/
 !**/src/**/repo/
 
 # 第三方模组编译依赖(运行时由玩家环境提供,不入库;详见 compat-libs/README.md)
-compat-libs/
-!compat-libs/README.md
+# ⚠️ git 语义:父目录被排除后不会进入该目录,子文件的 ! 规则一律失效。
+# 故改为「排除目录内除 README 外的所有内容」,再单独豁免 README。
+**/compat-libs/*
+!**/compat-libs/README.md
 
 # VERIFY 验证工具 (tools/)
 __pycache__/

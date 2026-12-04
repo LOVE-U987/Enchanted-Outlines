@@ -1,0 +1,16 @@
+// 1.20.1 Forge 独立构建的设置文件。
+// 与根目录 1.21.1 NeoForge 构建完全隔离：单独 wrapper、单独依赖解析、单独运行目录。
+pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        maven { url = 'https://maven.minecraftforge.net/' }
+        maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+    }
+}
+
+plugins {
+    // JDK 17 工具链自动解析（本机仅有 JDK 21 时由 Gradle 自动下载）
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+
+rootProject.name = 'enchanted-outlines-forge-1.20.1'

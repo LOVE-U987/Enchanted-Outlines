@@ -368,6 +368,18 @@ public final class Config {
                     "支持通配符：'minecraft:*' 匹配整个命名空间。不开光影时所有描边本就恒为纯色，本列表只在光影模式下生效。")
             .define("solidColorItems", "");
 
+    /**
+     * 诊断日志开关（常驻低频诊断：纹理读取失败、形状纹理降级、BEWLR 捕获统计等）。
+     * <p>
+     * 默认关闭：这些日志仅在出问题时需要，平时属噪音。开启后排障信息会带
+     * "[Enchanted Outlines]" 前缀输出到日志，便于定位描边缺失/变形/方形等问题。
+     */
+    public static final ModConfigSpec.BooleanValue DIAGNOSTIC_LOGGING = BUILDER
+            .comment("Enable low-frequency diagnostic logging (texture read failures, shape fallback, capture stats).",
+                    "开启低频诊断日志（纹理读取失败、形状纹理降级、BEWLR 捕获统计等）。",
+                    "false = 默认静默;true = 排障时开启,日志输出到游戏日志文件。")
+            .define("diagnosticLogging", false);
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     private static final Logger LOGGER = LogUtils.getLogger();

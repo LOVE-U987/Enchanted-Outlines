@@ -1,6 +1,70 @@
 # Enchanted Outlines Changelog
 
 ---
+## v0.3.0-forge.1(Forge 1.20.1 版本线)
+
+### 新增:Forge 1.20.1 版本线(2026-11-29)
+
+- 从 NeoForge 1.21.1 主线移植出独立的 Forge 1.20.1 构建(`forge-1.20.1/`,独立
+  Gradle 工程),不继承已废弃的 `1.20.1-forge` 旧分支(0.1.x 时代移植,落后主线
+  21 个提交,仅作 API 迁移清单参考)。
+- 架构:同仓库双构建 + 共享源码 `common/`(ratchet 式 —— 两侧都能编译才移入
+  common);算法层零改动,平台差异经门面隔离(顶点写入 / 附魔数据源 / 平台门面)。
+- 兼容范围:核心功能 + TaCZ + GeckoLib/AzureLib + Hazen'N Stuff + Cataclysm;
+  Sodium 开关在 1.20.1 删除(该版本对应 Embeddium)。
+- 版本号与元数据独立(`0.3.0-forge.1`,Forge 47.4.28 / Java 17)。
+
+### 修复:生产环境启动崩溃(dev 正常 / 生产炸)(2026-11-29)
+
+- 现象:开发环境(ForgeGradle runClient)完全正常,打成 jar 放进正式客户端却在
+  初始化期崩溃(`ItemRenderer.<clinit>` → `NoSuchMethodError:
+  ResourceLocation.tryBuild`;另一处 `FileToIdConverter.json`)。
+- 根因:**ForgeGradle 6 的打包任务产出未重映射的 jar** —— class 里仍是
+  official(mojmap) 方法名,而生产运行的是 SRG 名的 Minecraft jar,所有
+  `net.minecraft.*` 调用在运行时找不到目标。开发环境恰好跑 official 映射,
+  名字全对 → 永远看不到这个坑。
+  (`ResourceLocation.tryBuild` / `FileToIdConverter.json` 在 1.20.1 的 official
+  映射里存在、SRG 侧是 `m_214293_` / `m_246568_` 等另一套名字,属同一类双映射差异。)
+- 修复:部署产物改用 `reobfJar` 任务(整体重映射为 SRG 名);
+  `build.gradle` 新增 `verifyReobfJarJar` 任务做字节码门禁(产物不含 SRG 名直接
+  构建失败),杜绝再次打包出未重映射的 jar。
+- 附带:1.20.1 侧改用两边都原生的等价 API(`new ResourceLocation(...)`、
+  `resourceManager.listResources(dir, 谓词)` + 手工剥路径),避开映射口径差异。
+
+### 修复:光影激活时描边形态异常(混色 / 方形 / 消失)(2026-11-29)
+
+- 现象一:光影(Oculus 1.8.0 + Solas)下平面物品(钻石剑等)描边**完全消失**;
+  现象二:盾牌等 3D 物品在光影与无光影下均为**方形轮廓 + 混色**;
+  现象三:无光影下模组武器(Hazen'N Stuff 等)仍是**混色**,原版物品正常。
+- 根因(三层,逐层定位):
+  ① **检测时序** —— Iris/Oculus 反射面用 `static final` 缓存,在 OutlineRenderer
+  类加载瞬间(mod 构造期,早于 Oculus 就绪)求值,失败后被永久钉死为 null →
+  `isShaderPackInUse()` 恒 false → 光影下走错路径;
+  ② **混色根源是采样纹理而非 shader** —— 内置 emissive 的 fsh 是
+  `texel.rgb × vertexColor`,采样**物品原纹理**时 RGB 是物品色 → 金色描边被染成
+  暗金/棕;而**形状纹理**(rgb 已烘焙为纯描边色、alpha 为源贴图 alpha)输出恒为
+  纯色,且形状由 alpha 决定(零厚度贴片不再呈实心矩形 → 方形轮廓同时解决);
+  ③ **Iris 程序白名单** —— Iris 在 gbuffer 阶段只绘制它认识映射的原版程序,
+  `position_color_tex` 在世界上下文被跳过(GUI 屏幕空间不经光影故正常)。
+- 修复:
+  ① 反射面改**懒加载**(渲染期首次使用时解析,双重检查锁),"未解析"与"解析失败"
+  分开建模;
+  ② 全部路径改采样**形状纹理**(扁平 / 3D / 盔甲 / 鞘翅 / 投掷物 / Geo / BEWLR
+  捕获统一),纯色语义由纹理保证,与 shader 选择解耦;
+  ③ 双 RT 分工:无光影与 GUI 用原版 `position_color_tex`(采样直出,最纯),
+  光影世界用内置 emissive(Iris 认识)—— 顶点格式与 RT 格式严格配套
+  (1.20.1 `endVertex` 强校验元素填满,混配会运行期抛异常);
+  ④ 「按物体颜色降低曝光」恢复为**光影兼容模式专属**(emissive 全亮才需压暗
+  防过曝),消除"3D 物品比扁平物品暗"的割裂观感。
+- 边界:形状算法(顶点法线外扩 / 8 方向平移)零改动,铁律 3 语义不受影响。
+
+### 新增:诊断日志开关(2026-11-29)
+
+- 新增配置项 `diagnosticLogging`(默认关闭):控制纹理读取失败、形状纹理降级、
+  BEWLR 捕获守卫拒绝与捕获统计等低频诊断日志;排障时开启,平时静默。
+  1.21.1 与 1.20.1 两侧同步。
+
+---
 ## v0.3.0
 
 ## 未发布

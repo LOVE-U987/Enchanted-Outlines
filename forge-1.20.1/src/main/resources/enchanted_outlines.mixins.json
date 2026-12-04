@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.enchantedoutlines.mod.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "enchanted_outlines.refmap.json",
+  "client": [
+    "GuiGraphicsMixin",
+    "ItemInHandRendererMixin",
+    "ItemRendererMixin",
+    "SpriteContentsAnimatedTextureMixin",
+    "ThrownTridentRendererMixin",
+    "ElytraModelAccessor",
+    "ElytraLayerAccessor",
+    "ElytraLayerMixin",
+    "ItemRendererFoilMixin",
+    "HumanoidArmorLayerMixin"
+  ],
+  "mixins": []
+}

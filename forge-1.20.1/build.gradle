@@ -1,0 +1,135 @@
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'maven-publish'
+    id 'net.minecraftforge.gradle' version '[6.0.24,6.2)'
+    id 'org.spongepowered.mixin' version '0.7.38'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+// 1.20.1 使用 Java 17；本机只有 JDK 21 时由 foojay 工具链解析器自动下载。
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+    mappings channel: 'official', version: minecraft_version
+
+    runs {
+        client {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'debug'
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+        server {
+            workingDirectory project.file('run/server')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'debug'
+            args '--nogui'
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+    }
+}
+
+// 跨版本共享源码：与 1.21.1 构建引用同一份 common/，由平台门面隔离版本差异。
+sourceSets.main.java.srcDir '../common/src/main/java'
+sourceSets.main.resources.srcDir '../common/src/main/resources'
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.minecraftforge.net/' }
+    maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+
+    // Mixin 注解处理器（ForgeGradle 的 refmap 生成依赖它）
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // ⚠️ 不引入 MixinExtras(2026-11-29):Forge 1.20.1 不内置它,需 JarJar 内嵌;
+    // 而内嵌版与玩家/其他模组内嵌的不同版本共享同一 module id `mixinextras`
+    // → Forge 侧会禁用旧版加载新版,引发模块冲突崩溃(社区已有多起报告:
+    // MixinExtras issue #133 / AnvilFix issue #34 的 ResolutionException)。
+    // 本模组原仅用 2 处 @WrapOperation(包裹本体渲染调用以在异常路径恢复上下文标记),
+    // 已改为「原版 @Inject(RETURN) + 标记 TTL 自动过期」,不再需要 MixinExtras。
+
+    // TACZ 1.20.1 编译期依赖（仅编译；运行时由玩家环境提供，不分发其 jar）
+    compileOnly fileTree(dir: 'compat-libs', include: ['tacz*.jar'])
+}
+
+// ⚠️ 部署产物必须用 `reobfJar`，不能用 `jar`（2026-11-29 实锤）：
+// `jar` 只打包**未重映射**的 class（仍是 official/mojmap 方法名），
+// 而生产运行的是 **SRG** 名的 Minecraft jar → 所有 net.minecraft 方法调用
+// 在运行时找不到目标 → NoSuchMethodError（dev 全绿、生产初始化期必炸）。
+// `reobfJar` = jar → reobfJar（把产物整体重映射为 SRG 名），这才是可部署的产物。
+// 部署前自检：`unzip -p <jar> 'com/enchantedoutlines/mod/outline/OutlineRenderer.class' | grep -c 'm_[0-9]*_'`
+// 必须 > 0，否则说明拿到的是未重映射的 jar。
+tasks.register('verifyReobfJar') {
+    dependsOn 'reobfJar'
+    doLast {
+        def out = zipTree(tasks.jar.archiveFile.get().asFile).matching {
+            include 'com/enchantedoutlines/mod/outline/OutlineRenderer.class'
+        }
+        def found = false
+        out.each { f ->
+            if (new String(f.bytes, 'ISO-8859-1').contains('m_')) { found = true }
+        }
+        if (!found) {
+            throw new GradleException('部署产物未包含 SRG 名（未 reobf），生产环境会 NoSuchMethodError')
+        }
+        logger.lifecycle('[verifyReobfJar] 产物含 SRG 名，重映射正常')
+    }
+}
+
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+    config "${mod_id}.tacz.mixins.json"
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+// 只对 mods.toml 做占位符替换，避免误伤其他资源里的 ${...}
+processResources {
+    var replaceProperties = [
+            minecraft_version: minecraft_version,
+            forge_version    : forge_version,
+            mod_id           : mod_id,
+            mod_name         : mod_name,
+            mod_license      : mod_license,
+            mod_version      : mod_version,
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/mods.toml']) {
+        expand replaceProperties
+    }
+}
+
+publishing {
+    publications {
+        register('mavenJava', MavenPublication) {
+            from components.java
+        }
+    }
+    repositories {
+        maven {
+            url "file://${project.projectDir}/repo"
+        }
+    }
+}

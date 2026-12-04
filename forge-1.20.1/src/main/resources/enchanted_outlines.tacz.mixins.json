@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.enchantedoutlines.mod.mixin.tacz",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "enchanted_outlines.refmap.json",
+  "plugin": "com.enchantedoutlines.mod.mixin.tacz.TaczMixinPlugin",
+  "client": [
+    "TaczGunModelMixin"
+  ],
+  "mixins": []
+}

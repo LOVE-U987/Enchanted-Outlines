@@ -1798,6 +1798,9 @@ public final class OutlineRenderer {
      * @param reason  失败原因描述
      */
     private static void logTextureReadFailure(ResourceLocation texture, String reason) {
+        if (!Config.DIAGNOSTIC_LOGGING.get()) {
+            return; // 诊断日志开关关闭(默认):静默
+        }
         String key = reason + "#" + texture;
         long now = System.currentTimeMillis();
         if (TEX_READ_FAIL_LOG_THROTTLE.size() > LOG_THROTTLE_MAX_ENTRIES) {
@@ -1825,6 +1828,9 @@ public final class OutlineRenderer {
      * @param reason  失败原因描述
      */
     private static void logShapeFallback(ResourceLocation texture, String reason) {
+        if (!Config.DIAGNOSTIC_LOGGING.get()) {
+            return; // 诊断日志开关关闭(默认):静默
+        }
         String key = reason + "#" + texture;
         long now = System.currentTimeMillis();
         if (TEX_READ_FAIL_LOG_THROTTLE.size() > LOG_THROTTLE_MAX_ENTRIES) {

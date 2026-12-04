@@ -115,6 +115,9 @@ final class BewlrCapture {
      */
     private static void logCaptureReject(ItemStack stack, ItemDisplayContext context, String reason,
                                          int verts, float sx, float sy, float sz, float centerLen) {
+        if (!Config.DIAGNOSTIC_LOGGING.get()) {
+            return; // 诊断日志开关关闭(默认):静默
+        }
         String itemId = String.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()));
         long now = System.currentTimeMillis();
         if (GUARD_LOG_THROTTLE.size() > OutlineRenderer.LOG_THROTTLE_MAX_ENTRIES) {
@@ -138,6 +141,9 @@ final class BewlrCapture {
      * @param detail 完整日志内容(自带 "[Enchanted Outlines]" 前缀)
      */
     private static void logCaptureDiag(String key, String detail) {
+        if (!Config.DIAGNOSTIC_LOGGING.get()) {
+            return; // 诊断日志开关关闭(默认):静默
+        }
         long now = System.currentTimeMillis();
         if (GUARD_LOG_THROTTLE.size() > OutlineRenderer.LOG_THROTTLE_MAX_ENTRIES) {
             GUARD_LOG_THROTTLE.clear(); // 容量兜底:仅丢"上次打印时刻",节流窗口重来

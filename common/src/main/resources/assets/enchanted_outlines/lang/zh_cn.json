@@ -82,5 +82,7 @@
   "enchanted_outlines.config.bewlrGlobalBufferSwap": "全局缓冲旁路捕获",
   "enchanted_outlines.config.bewlrGlobalBufferSwap.tooltip": "默认开启(2026-09-26 v1-bypass 重新设计):某些渲染器(TACZ 的 BedrockModel.render)绕过传入的 buffer 直接写全局共享 bufferSource,普通捕获拿不到其几何;开启后捕获期间临时替换全局 bufferSource,并以真实 pose 捕获 —— 捕获到的顶点 = 本体最终绘制坐标,原样发射零重放。旧 v2.1 的 identity+重放组合对'读 pose'型渲染器产出假定空间垃圾('巨大模型错位'回归根因),已移除。几何统计走节流日志(swap-stats)输出;出现错位可关闭本项回到无描边。",
   "enchanted_outlines.config.shapeTextureCacheLimit": "形状纹理缓存上限",
-  "enchanted_outlines.config.shapeTextureCacheLimit.tooltip": "形状纹理缓存的 LRU 上限(32-2048,默认 256)。缓存键含贴图/描边色/混色/动画帧,颜色与动画组合多时可能膨胀;超限驱逐最久未使用的条目并注销纹理,防止显存缓慢泄漏。"
+  "enchanted_outlines.config.shapeTextureCacheLimit.tooltip": "形状纹理缓存的 LRU 上限(32-2048,默认 256)。缓存键含贴图/描边色/混色/动画帧,颜色与动画组合多时可能膨胀;超限驱逐最久未使用的条目并注销纹理,防止显存缓慢泄漏。",
+  "enchanted_outlines.config.diagnosticLogging": "诊断日志",
+  "enchanted_outlines.config.diagnosticLogging.tooltip": "开启低频诊断日志(纹理读取失败、形状纹理降级、BEWLR 捕获统计等),排障时开启。"
 }
