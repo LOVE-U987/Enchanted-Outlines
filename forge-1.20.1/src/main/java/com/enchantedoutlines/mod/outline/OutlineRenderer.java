@@ -1194,14 +1194,21 @@ public final class OutlineRenderer {
         }
         RenderType renderType;
         if (model.isGui3d()) {
-            // ⚠️ 2026-11-29:3D 物品恒走"逐 sprite 形状纹理"路径(与光影分支同款)。
-            // 根因(实测混色):emissive fsh = {@code texel.rgb × vertexColor},采样
-            // **物品原纹理**(BLOCK_SHEET)时 RGB 是物品色 → 金色描边被染成暗金/棕。
-            // 形状纹理 RGB 已烘焙为纯描边色、alpha 为源贴图 alpha → 纯色且形状正确。
-            // 几何算法不变(顶点法线外扩,铁律 3)。
-            renderWorld3dShapeMasked(geo, pose, packedColor, offset, opaque);
-            outlineBuffers.endBatch();
-            return;
+            // ⚠️ 2026-12-04 恢复光影混色(上一轮过度修复:为消灭"无光影错误染色"把
+            // 光影下的正当混色也写死了纯色)。正确语义与 1.21.1 对齐:
+            //   - 光影 + 混色开(非强制纯色/展示框/石质):采样 BLOCK_SHEET **原纹理**,
+            //     内置 emissive 的 {@code texel.rgb × vertexColor} = 物品色 × 描边色
+            //     = <b>混色</b>;形状由几何外扩决定(3D 有体积,无零厚度方形问题);
+            //   - 其余(无光影/GUI/关混色/强制纯色/展示框/石质):逐 sprite 形状纹理
+            //     纯色(2026-11-08 修复的防方形路径,实机已验收)。
+            boolean mixWanted = fallback && Config.ITEM_PIXEL_COLOR_GLINT.get()
+                    && !ColorResolver.isSolidOutline(currentOutlinedItem());
+            if (!mixWanted || opaque || geo.allStone) {
+                renderWorld3dShapeMasked(geo, pose, packedColor, offset, opaque);
+                outlineBuffers.endBatch();
+                return;
+            }
+            renderType = pureSolidOutlineRenderType(TextureAtlas.LOCATION_BLOCKS);
         } else {
             // 扁平物品:形状由形状纹理 alpha 决定(见 renderFlatOutlineShape)。
             renderType = pureFlatOutlineRenderType(TextureAtlas.LOCATION_BLOCKS);
@@ -1609,13 +1616,18 @@ public final class OutlineRenderer {
         // 发射格式(fullFormat),三处必须一致,否则 NEW_ENTITY RT 配三元素顶点会在
         // endVertex 抛"元素未填满"(2026-11-29 光影下轮廓整体消失的根因之一)。
         boolean fallback = needVanillaShaderFallback();
-        // 形状纹理烘焙颜色模式(GUI 内恒纯色,与方块一致;GUI 外按混色配置烘焙
+        // 形状纹理烘焙颜色模式(GUI 内恒纯色,与方块一致;世界按混色配置烘焙
         // "描边色×贴图像素色",贴合物品本体颜色调制)。GUI 由 GuiGraphicsMixin 的
         // IN_GUI_RENDER 标记保证。
-        // ⚠️ 2026-11-29:光影 fallback 也改走纯色程序(position_color_tex)后,
-        // **不再混色** —— 混色烘焙正是"混色"现象的来源,且 emissive 的方向光调制
-        // 会再叠一层。故 mix 一律为 false(纯描边色),GUI/世界一致。
-        boolean mix = false;
+        // ⚠️ 2026-12-04 恢复光影混色(上一轮过度修复把它写死 false):混色的正确
+        // 打开方式是**烘焙**而非采样原纹理 —— mix=true 时形状纹理 rgb 烘为
+        // "描边色×贴图像素色"(ShapeKey 含 mix 维度,缓存稳定),alpha 遮罩不变 →
+        // 既得混色又保形状(无方形),且不触发 emissive 采样原纹理的任何副作用。
+        // 门禁与 1.21.1 一致:仅光影 fallback 生效(GUI/无光影恒纯色,2026-09-06
+        // 与 2026-10-02 用户决策),强制纯色列表与动画定义物品视为纯色
+        // (混色烘焙会按帧爆纹理,且动画色再乘物体色无意义)。
+        boolean mix = fallback && !isInGuiRender() && Config.ITEM_PIXEL_COLOR_GLINT.get()
+                && !ColorResolver.isSolidOutline(currentOutlinedItem()) && !animated;
         // 形状纹理烘焙了描边色(静态路径顶点色为白,见 emitQuadShape;动画路径烘焙白色、
         // 顶点色为当前动画色),自定义 shader 必须混入 texel.rgb 才能得到描边色,
         // 否则输出白色(2026-08-31 事故)。
