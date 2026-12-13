@@ -1,0 +1,11 @@
+{
+  "effect": {
+    "mode": "cycle",
+    "colors": ["#6BCBFF", "#9AE8FF", "#7FA8FF", "#5AD9C8"],
+    "period_ms": 10000,
+    "easing": "smooth",
+    "star_density": 0.30,
+    "star_size": 1.0,
+    "twinkle_s": 8.33
+  }
+}

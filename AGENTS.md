@@ -56,20 +56,44 @@
 - 扁平物品 = 形状纹理(alpha 遮罩);3D 物品 = 几何外扩;盔甲/鞘翅/投掷物 = 逐 cube 放大壳。
 - 这三条路径的**形状来源与几何**保持 v0.1.2 设计,任何优化(缓存/预处理)不得改变其语义。
 
-### 3.5 扁平物品描边必须用形状纹理(精灵相对 UV),禁止用模型 UV 采样 BLOCK_SHEET
-- **事故(2026-08-16)**:扁平描边旧实现 `emitQuad` 直接把模型 quad 的 UV 交给着色器采样
-  BLOCK_SHEET。原版扁平物品(剑/工具)烘焙后的 quad UV 是精灵在 atlas 的<b>绝对 UV</b>
-  (模型生成器写入),采样正确 → 剑形轮廓;但<b>模组扁平模型</b>(BEWLR 平面变体/手写模型)
-  的 UV 常是 [0,1] 全图,采样越出精灵区域 → 整块 quad 全不透明 → <b>描边变成平面正方形</b>
-  (不遵循轮廓)。
-- **规则**:扁平物品(GUI/手持)描边一律走 `renderFlatOutlineShape` —— CPU 读贴图 alpha
-  生成形状纹理(`shapeTextureFor`)+ 精灵相对 UV(`emitQuadShape`)渲染,形状由贴图 alpha
-  决定、与模型 UV 无关;颜色恒为纯描边色(不混色),换取任意模组扁平物品轮廓完整。
-  3D 物品(方块/盾牌/三叉戟)仍走几何外扩(`renderVertexNormalExpand`/`renderGui3dInflate`),
+### 3.5 扁平物品描边:外形与纹理投影必须解耦,且**只允许一套烘焙实现**
+- **事故 A(2026-08-16)**:扁平描边旧实现 `emitQuad` 直接把模型 quad 的 UV 交给着色器采样
+  BLOCK_SHEET。原版扁平物品(剑/工具)烘焙后的 quad UV 是精灵在 atlas 的<b>绝对 UV</b>,
+  采样正确 → 剑形轮廓;但<b>模组扁平模型</b>(BEWLR 平面变体/手写模型)的 UV 常是 [0,1]
+  全图,采样越出精灵区域 → 整块 quad 全不透明 → <b>描边变成平面正方形</b>。
+- **事故 B(2026-12-13,「只有钻石长矛有问题」)**:混色曾走<b>另一套独立烘焙</b>
+  (`edgeColorShapeTexture` + 自己的 BFS),与虹灯/纯色的 `shapeTextureFor` 是两份代码。
+  公式看着一样,实现天然有差异 → 同一物品在<b>手持与世界环境</b>下描边外形对不上;
+  用户的判定信号是「**虹灯算法下外形正确**」(虹灯走的是 `shapeTextureFor`)。
+  连带查出通道打包错误:写回用 `(a<<24)|(R<<16)|(G<<8)|B`,而 `setPixelRGBA` 收
+  **ABGR**(`(a<<24)|(B<<16)|(G<<8)|R`)→ 红蓝互换。
+- **规则(v0.3.1 未发布调整,2026-12-13 定稿)**:
+  > 纹理投影<b>只影响轮廓的颜色,不影响轮廓的外形</b>;外形与颜色必须走<b>同一份</b> alpha 计算。
+  1. <b>外形</b> = `DIAG_OFFSETS` 4 对角平移整张 quad 叠加(v0.3.0 基线),形状完全由
+     本体贴图 alpha 决定;<b>禁止</b>放大几何、禁止把 alpha 做 texel 膨胀、禁止用
+     padding 纹理重映射 UV —— 任何改变 alpha 布局的做法都会改写外形(实机多轮反馈)。
+  2. <b>颜色</b> = `shapeTextureFor(..., mix=true)` 烘焙时把 RGB 换成「描边色 ×
+     <b>最近轮廓像素</b>色相」;距离场由 `computeEdgeField` <b>一次 BFS</b>同时产出
+     「距离 + 最近轮廓像素索引」,alpha 渐隐与色相强度共用,结构上不可能分叉。
+  3. `emitQuadShape` 输出<b>精灵相对 UV 并钳制到 [0,1]</b>:模组 [0,1] 全图 UV 必须先
+     归一化,不钳制会采到图集相邻精灵(整块色块事故)。
+  4. <b>位移下限 1 texel</b>(`flatOutlineOffset` = `max(thickness×0.5/16, 1/贴图边长)`):
+     thickness=1 在 16×16 贴图上只有 0.5 texel,亚 texel 平移会采样到半透明边缘像素
+     → 描边破碎发白(实机与"多余白色部分"同源)。
+- **禁止**:
+  - 为某个颜色模式<b>另写一套形状烘焙</b>(事故 B:两套实现 = 两个外形);
+  - 用<b>模型原始 UV</b> 直接采样图集;把动态色(虹灯/cycle)烘进形状纹理缓存键
+    (烘白 + 顶点色,见 2026-11-08 事故);用"膨胀/放大"实现纹理投影;
+  - 读图失败时回退 `WHITE_TEXTURE`(alpha 全满 → 实心白块,返回 null 让调用方跳过)。
+- 3D 物品(方块/盾牌/三叉戟)仍走几何外扩(`renderVertexNormalExpand`/`renderGui3dInflate`),
   不受影响。
-- 参考实现:`OutlineRenderer.renderFlatOutlineShape` / `guiOutlineRenderType` / `emitQuadShape`。
-- ⚠️ 删除"模型 UV 采样"路径的兜底:若形状纹理 alpha 读取失败(见铁律 1/5)会回退纯白矩形
-  → 又是正方形;因此修扁平描边前先确认 ImageIO 与 `spriteOriginalImage` 父类链查找未被破坏。
+- 参考实现:`OutlineRenderer.renderFlatOutlineShape` / `flatOutlineOffset` /
+  `shapeTextureFor` / `shapeTexture` / `bakeShapeTexture` / `mixEdgeHue` /
+  `computeEdgeField` / `emitQuadShape`(全部单一来源,禁止再分叉)。
+- ⚠️ 形状纹理缓存键(`ShapeKey`)含颜色/混色档位/帧/不透明度,LRU 由
+  `shapeTextureCacheLimit` 控制;资源重载经 `invalidateCaches` 统一清理。
+- ⚠️ 若贴图 alpha 读取失败(见铁律 1/5)调用方会跳过该 sprite(不画白矩形);改扁平描边
+  前先确认 ImageIO 与 `spriteOriginalImage` 父类链查找未被破坏。
 
 ### 3.6 Geo 骨骼描边统一采样本体贴图轮廓;贴图透明部件无描边
 - **事故与方案演进(2026-08-16)**:Geo 物品(武器/法杖)与盔甲(GeckoLib/AzureLib 骨骼)
@@ -89,6 +113,22 @@
 - 参考实现:`OutlineRenderer.renderGeoModelOutline` / `renderAzureLibArmorOutline` /
   `renderGeckoLibArmorOutline` 全部用 `armorOutlineRenderType`。
 
+### 6.10 mixin 包里不得放普通类(违反即世界描边静默全灭)
+- **事故(2026-12-06)**:`IrisShaderCompat`(普通辅助类)被放进 mixin 包
+  `com.enchantedoutlines.mod.mixin.iris` → Mixin 抛
+  `IllegalClassLoadError: ... is in a defined mixin package ... cannot be referenced
+  directly`。`needVanillaShaderFallback()` 每次调用即抛,而世界/手持/盔甲描边入口
+  的 `catch (Throwable)`(描边不得影响本体,设计正确)把它**静默吞掉** →
+  **世界/手持/盔甲描边全部消失且日志无任何报错**,仅 GUI 因提前 return 幸免。
+- **规则**:
+  - mixin 包里**只放 mixin 类**;任何被普通代码引用的辅助类放包外
+    (如 `mod.compat` / `mod.outline`);
+  - 描边入口的 `catch (Throwable)` 必须走 `OutlineRenderer.logOutlineFailure(...)`
+    (常驻 5s 节流 warn),**禁止纯静默 `catch (Throwable ignored)`** —— 静默吞异常
+    会让"描边消失"完全无从定位;
+  - `verify.py` 的「mixin 包内有未注册类」已是 error 级门禁(普通类必然触发
+    IllegalClassLoadError),新增 mixin 包时注意不要把辅助类放进去。
+
 ## 性能优化纪律
 
 ### 4. 几何缓存不得改变渲染结果
@@ -102,6 +142,8 @@
 - **4 对角环**:`DIAG_OFFSETS`(4 对角)替代旧 8 方向 —— 对角拷贝(位移 ±t)任一轴
   范围与基向拷贝一致(t ≤ 面片半径时基向 4 拷贝纯冗余)→ 环范围不变、绘制量减半、
   边中点双重 alpha 叠加消失。极端 t > 面片半径有细缝,接受(非错位)。
+  ⚠️ 2026-12-13 定稿:<b>扁平标准描边与 BEWLR v2.1 平坦捕获都用本表</b>;纹理投影
+  只改颜色不改外形(见铁律 3.5),禁止把本表换成几何放大/alpha 膨胀。
 - **ε 推挤**:`NORMAL_EPSILON`(1e-4 模型单位)—— 外扩顶点额外沿法线推一点,描边面
   与本体表面永不共面(防 z-fighting 边界情况)。已应用于 `renderVertexNormalExpand` +
   捕获发射器;Lionfish/Geo/armor 路径可后续按需加。
@@ -386,10 +428,14 @@
 
 ### 8. 验证工具优先用 Python;提交前必须过 VERIFY 门禁
 - **一键门禁**:`.\verify.bat`(或 `python tools/verify.py`)—— 编译门禁 +
-  上文铁律静态扫描(铁律 1/1.5/2/6/6.7/6.9/7/8、缓存登记、mixin 注册)+
+  Checkstyle 代码规范(50行/命名/未用import/TODO,2026-12-06 落地)+
+  上文铁律静态扫描(铁律 1/1.5/2/6/6.7/6.9/7/8、缓存登记、mixin 注册、
+  mixin 目标存在性:注入目标须在仓库源码或 compat-libs jar 中真实存在)+
   zh_cn/en_us 配置键一致性。选项:`--no-compile`(跳过 gradle,秒级)、
-  `--only rules`、`--json`、`--list`、`--install-hook`(装 git pre-commit,可选)。
+  `--only lint`、`--only rules`、`--json`、`--list`、`--install-hook`(装 git pre-commit,可选)。
   确凿违规退出码 1(可用于 CI/pre-commit),启发式提示只告警不阻塞。
+  Checkstyle 直调 `tools/lib/checkstyle-*-all.jar`(jar 不入库,下载见 `tools/lib/README.md`);
+  MethodLength 存量基线 `config/checkstyle/suppressions.xml` **只减不增**。
   **改动渲染代码后、提交前先跑它。**
 - **检查本身要自检**:`python tools/verify_selftest.py` —— 向仓库临时注入已知违规,
   断言每条检查真的能抓到,再无条件还原并复查干净仓库 0 错误。**改动
@@ -398,6 +444,8 @@
   序列图帧数)、`tools/check_texture_alpha.py`(alpha 组成 → 形状纹理可用性)、
   `tools/check_png_trns.py`(tRNS 专项,`--scan <目录>` 批量审计),基于 Pillow,
   不要手写 PNG 解码或猜。
+- 知识库笔记格式校验用 `python tools/check_kb_notes.py`(文件名《[日期][项目名] 主题》、
+  日期合法、蒸馏笔记必含来源与许可证;沉淀入库前先跑)。
 - 截图分析用 `tools/analyze_screenshot.py`(统计描边色像素密度判断实心/轮廓;
   `--expect outline|solid` 可作回归断言,判定不符退出码 1)。
 - ⚠️ VERIFY 只做**静态**验证,**不替代实机跑游戏**(见下方"构建与测试")。

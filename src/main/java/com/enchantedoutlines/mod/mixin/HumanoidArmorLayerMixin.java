@@ -71,7 +71,8 @@ public abstract class HumanoidArmorLayerMixin {
             if (!OutlineRenderer.INSTANCE.isGeckoLibArmor(stack)) {
                 continue;
             }
-            int color = ColorResolver.resolve(stack);
+            // 预览覆盖(round 2,轮廓包预览屏盔甲架):非预览 = 原路径(逐值不变)
+            int color = OutlineRenderer.previewColorOrResolve(stack);
             if (color == -1) {
                 continue;
             }
@@ -119,7 +120,8 @@ public abstract class HumanoidArmorLayerMixin {
         if (armorItem.getEquipmentSlot() != slot) {
             return;
         }
-        int color = ColorResolver.resolve(stack);
+        // 预览覆盖(round 2,轮廓包预览屏盔甲架):非预览 = 原路径(逐值不变)
+        int color = OutlineRenderer.previewColorOrResolve(stack);
         if (color == -1) {
             return;
         }
@@ -193,7 +195,9 @@ public abstract class HumanoidArmorLayerMixin {
 
         try {
             OutlineRenderer.INSTANCE.renderArmorOutline(pose, outlineModel, texture, color, thickness, slot);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            // 常驻节流诊断(2026-12-06):静默吞异常曾让"盔甲描边消失"无从定位
+            OutlineRenderer.logOutlineFailure("armor", stack.getItem(), t);
             // 描边是附加效果:失败不影响本体渲染(原实现无 catch,异常会上抛崩溃,
             // 与其他入口统一为静默)
         } finally {

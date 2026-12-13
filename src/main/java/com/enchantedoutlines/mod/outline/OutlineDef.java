@@ -176,6 +176,27 @@ public final class OutlineDef {
     }
 
     /**
+     * 调色板第 i 个 key 色(i 按调色板长度取模循环;供效果系统 uniform
+     * 上传 4 相色,palette 不足 4 色时循环补齐)。
+     *
+     * @param index 调色板索引(任意整数)
+     * @return 不透明 ARGB
+     */
+    public int color(int index) {
+        return this.colors[Math.floorMod(index, this.colors.length)];
+    }
+
+    /**
+     * 循环周期(游戏刻;毫秒 ÷ 50)。供效果系统把周期传给 GPU 侧
+     * (fsh 的底色 4 相插值以 tick 计)。
+     *
+     * @return 周期(tick,≥ 5)
+     */
+    public float periodTicks() {
+        return this.periodMs / 50f;
+    }
+
+    /**
      * 求值某一时刻的颜色:沿调色板循环插值。每帧调用(与虹灯同款零缓存设计)。
      *
      * @param nowMs 当前时间戳(System.currentTimeMillis())

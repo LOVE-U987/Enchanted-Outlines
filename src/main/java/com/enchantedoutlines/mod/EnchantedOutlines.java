@@ -32,10 +32,19 @@ public class EnchantedOutlines {
         modEventBus.addListener(this::onModConfig);
     }
 
-    /** 配置加载/重载时捕获 ModConfig 引用。 */
+    /**
+     * 配置加载/重载时捕获 ModConfig 引用。
+     * <p>
+     * 仅 <b>Loading</b> 执行存量迁移({@link Config#migrateLegacyMixSwitch()}),
+     * Reloading(含迁移自身 save() 派发的)只做捕获与缓存失效 —— 防迁移递归
+     * (计划 2.2,评审 #1 方案 B)。
+     */
     private void onModConfig(ModConfigEvent event) {
         if (event.getConfig().getSpec() == Config.SPEC) {
             Config.MOD_CONFIG = event.getConfig();
+            if (event instanceof ModConfigEvent.Loading) {
+                Config.migrateLegacyMixSwitch();
+            }
             Config.invalidateCache();
         }
     }

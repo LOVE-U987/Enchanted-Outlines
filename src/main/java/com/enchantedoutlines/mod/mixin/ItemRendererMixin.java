@@ -174,14 +174,18 @@ public abstract class ItemRendererMixin {
                     return; // 拿不到模型：跳过 (与修复前一致)
                 }
             } else if (context == ItemDisplayContext.FIXED) {
-                // 物品展示框：物品是背景物体 (贴墙/距玩家远),半透明描边 (即使 boost 抬升)
-                // 在明亮场景中仍透出背景几乎不可见 → 硬切不透明：非透明像素一律
-                // alpha=1.0 纯色，轮廓完全不透明。偏移不变。
-                OutlineRenderer.INSTANCE.renderHandOutline(model, pose, color, thickness, 2.0f, true);
+                // 物品展示框：物品是背景物体(贴墙/距玩家远) → 用 boost=2.0 把内缘推到不透明,
+                // 保证明亮场景可读；但<b>不再硬切</b>(2026-12-13 实机：手持/掉落物/展示框
+                // 的描边"外形"不一致)。硬切只改 alpha 值不改覆盖 texel,却让可见边缘比其它
+                // 上下文更宽 → 视觉上轮廓形状对不上;统一走"源alpha × 距离场渐隐"曲线后,
+                // 各上下文的外形一致,展示框仅靠 boost 更实更亮。
+                OutlineRenderer.INSTANCE.renderHandOutline(model, pose, color, thickness, 2.0f, false);
             } else {
                 OutlineRenderer.INSTANCE.renderHandOutline(model, pose, color, thickness);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            // 常驻节流诊断(2026-12-06):静默吞异常曾让"世界描边消失"无从定位
+            OutlineRenderer.logOutlineFailure("itemrender", stack.getItem(), t);
             // 描边是附加效果:失败不影响本体渲染(原实现无 catch,异常会上抛崩溃,
             // 与其他入口统一为静默)
         } finally {

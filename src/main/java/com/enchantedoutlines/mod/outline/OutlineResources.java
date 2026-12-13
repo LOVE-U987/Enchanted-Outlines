@@ -103,6 +103,8 @@ public final class OutlineResources extends SimplePreparableReloadListener<Map<R
     @Override
     protected void apply(Map<ResourceLocation, JsonElement> files, ResourceManager resourceManager,
                          ProfilerFiller profiler) {
+        // 资源包算法开关(v0.3.1):outline_meta.json 随资源重载刷新,读取失败回落配置
+        OutlinePackMeta.reload(resourceManager);
         Map<ResourceLocation, OutlineDef> parsed = new HashMap<>();
         for (Map.Entry<ResourceLocation, JsonElement> entry : files.entrySet()) {
             ResourceLocation itemId = itemIdFromKey(entry.getKey());

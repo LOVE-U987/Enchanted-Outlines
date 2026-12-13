@@ -26,6 +26,15 @@ import net.neoforged.neoforge.common.ModConfigSpec;
  */
 public final class Config {
 
+    /** 内置轮廓包条目名:程序化轮廓算法(模组自带,默认;展示名「内置 · 程序化轮廓」)。 */
+    public static final String BUILTIN_PROCEDURAL = "_builtin_procedural";
+
+    /** 旧条目名 "_builtin_ppr"(误读缩写,已弃用):仅作旧配置读取迁移,禁止新代码引用。 */
+    public static final String LEGACY_BUILTIN_PPR = "_builtin_ppr";
+
+    /** 内置轮廓包条目名:RPG 虹灯(动态彩虹描边)。 */
+    public static final String BUILTIN_RPG_RAINBOW = "_builtin_rpg_rainbow";
+
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
     // ==================== 通用 ====================
@@ -36,27 +45,36 @@ public final class Config {
                     "关闭后任何界面都不再渲染描边。")
             .define("enable", true);
 
-    /** 物品描边厚度 (名义像素，支持小数;实际偏移 = 值 × 0.5，因贴图边缘渐变像素也会计入视觉宽度)。GUI / 手持 / 投掷物通用。 */
+    /**
+     * 物品描边厚度(相对物品宽度,支持小数)。
+     * <p>
+     * <b>语义(2026-12-13 定稿)</b>:数值 = 物品宽度的百分比 × 3.125(1 ≈ 3.1%、8 ≈ 25%)。
+     * GUI / 手持 / 掉落物 / 展示框共用同一比值 —— 各上下文的<b>相对</b>宽度一致;
+     * 屏幕上的绝对像素由原版缩放与透视决定(手持物品更大 → 像素更多),不做像素补偿。
+     * 0 = 关闭描边扩张。
+     */
     public static final ModConfigSpec.DoubleValue THICKNESS = BUILDER
-            .comment("Outline thickness for items in pixels beyond the item sprite (0-8, decimal allowed).",
-                    "物品 (GUI/手持/投掷物) 描边超出物品贴图的像素数，支持小数，0 关闭描边扩张。",
-                    "实际偏移 = 值 × 0.5(贴图边缘渐变像素也会计入视觉宽度，1 即约半像素细线)。")
+            .comment("Item outline thickness as a fraction of the item width (0-8, decimal allowed; 1 = ~3.1%, 8 = 25%).",
+                    "物品描边厚度 = 物品宽度的相对比例(0-8,支持小数;1 ≈ 3.1%,8 = 25%)。",
+                    "GUI/手持/掉落物/展示框共用同一比例,相对宽度一致;屏幕像素数由原版缩放与透视决定。",
+                    "0 = 关闭描边扩张。")
             .defineInRange("thickness", 1.0, 0.0, 8.0);
 
-    /** 盔甲描边厚度 (名义像素，支持小数;实际偏移 = 值 × 0.5)。 */
+    /** 盔甲描边厚度(模型单位系数,支持小数);语义与应用范围见 {@link #THICKNESS}。 */
     public static final ModConfigSpec.DoubleValue ARMOR_THICKNESS = BUILDER
-            .comment("Outline thickness for worn armor in pixels beyond the model (0-8, decimal allowed).",
-                    "盔甲描边超出模型的像素数，支持小数，0 关闭盔甲描边扩张。")
+            .comment("Worn-armor outline thickness (model-space factor, decimal allowed; 0 disables).",
+                    "盔甲描边厚度(模型空间系数,支持小数;0 关闭盔甲描边扩张)。",
+                    "与物品 thickness 同一套相对语义,数值更大(盔甲模型约 1.8 单位高)。")
             .defineInRange("armorThickness", 8.0, 0.0, 20.0);
 
-    /** 展示框 (物品展示框/FIXED) 描边厚度 (名义像素);-1 = 跟随全局 thickness。 */
+    /** 展示框(FIXED)描边厚度,-1 = 跟随全局 {@link #THICKNESS}(同一相对语义)。 */
     public static final ModConfigSpec.DoubleValue ITEM_FRAME_THICKNESS = BUILDER
             .comment("Outline thickness for items in item frames (-1 = follow global thickness).",
-                    "展示框 (物品展示框) 内物品的描边厚度,支持小数:",
-                    "-1 = 跟随全局 thickness (默认);>=0 时覆盖全局值 (背景物体常需要更粗的描边)。")
+                    "展示框(物品展示框)内物品的描边厚度,支持小数:",
+                    "-1 = 跟随全局 thickness (默认);>=0 时覆盖全局值(背景物体常需要更粗的描边)。")
             .defineInRange("itemFrameThickness", -1.0, -1.0, 8.0);
 
-    /** 掉落物 (GROUND) 描边厚度 (名义像素);-1 = 跟随全局 thickness。 */
+    /** 掉落物(GROUND)描边厚度,-1 = 跟随全局 {@link #THICKNESS}(同一相对语义)。 */
     public static final ModConfigSpec.DoubleValue GROUND_THICKNESS = BUILDER
             .comment("Outline thickness for dropped items (-1 = follow global thickness).",
                     "掉落物 (GROUND) 的描边厚度,支持小数:",
@@ -70,19 +88,53 @@ public final class Config {
             .define("mergeMode", "highest");
 
     /**
-     * 附魔光效是否根据物品每个像素的颜色确定 (光影兼容模式)。
+     * [迁移载体,已无渲染消费] 旧「附魔光效混合物品颜色」开关。
      * <p>
-     * <b>2026-10-02 语义修正(用户决策)</b>:本开关仅<b>光影兼容模式</b>下生效
-     * (混色依据配置);<b>不开光影时代码级强制纯色</b>(renderFlatOutlineShape 的
-     * mix 计算含 needVanillaShaderFallback 门禁,无视本开关)。
+     * 混色语义自 v0.3.1 起由 {@link #MIX_STRENGTH}(混色强度 0–100%)接管;本键仅用于
+     * 存量配置迁移:NeoForge 在 {@code ModConfigEvent.Loading} 之前执行
+     * {@code ModConfigSpec.correct()} 删除 spec 外未知键,若从 spec 删除本键则旧值
+     * 在迁移代码读到之前已丢失 —— 故保留 spec 键一版作迁移载体。
+     * 迁移({@link #migrateLegacyMixSwitch()}):旧值为 false → 写
+     * {@code mixStrength=0} 并把本键置回 true(一次性标记);下一版本移除本键。
      */
     public static final ModConfigSpec.BooleanValue ITEM_PIXEL_COLOR_GLINT = BUILDER
-            .comment("Mix outline color with each item pixel color (shader-compat mode only; no-shader mode is always pure color).",
-                    "附魔光效是否根据物品每个像素的颜色确定 (仅光影兼容模式下生效;不开光影时描边恒为纯色):",
-                    "true = 光影模式下描边色与物品贴图像素颜色混合 (扁平物品与 3D 物品均生效，保留物品形状，颜色混合后独特有趣);",
-                    "false = 光影模式下描边为纯色:扁平物品仍保留物品形状 (需读取贴图 alpha，首次渲染该物品有一次性的小开销),3D 物品形状由几何决定。",
-                    "盾牌/三叉戟近似盒模型恒为纯色。")
+            .comment("[LEGACY migration carrier, no render effect] Old per-pixel color mix switch;",
+                    "false in existing configs is migrated to mixStrength=0 on load, then reset to true.",
+                    "[迁移载体,已无渲染效果] 旧「附魔光效混合物品颜色」开关;存量配置的 false 会在加载时迁移为",
+                    "mixStrength=0(混色强度),随后本键被重置为 true。下一版本移除。")
             .define("itemPixelColorGlint", true);
+
+    /**
+     * 混色强度百分比(0–100,默认 100,替代旧 itemPixelColorGlint 开关)。
+     * <p>
+     * 语义:0 = 纯描边色(等价旧开关 false);100 = 完整色相混合(色相取物品像素,
+     * 内缘封顶 {@code HUE_MIX_STRENGTH_MAX}=0.70,由内到外递减)。烘焙强度 = 滑条% × 距离衰减。
+     * 仅光影兼容模式且非 GUI 生效(GUI 恒纯色,2026-09-06 约定不变);
+     * <b>同时门禁盔甲/Geo/BEWLR 的纹理混色</b>(0 = 该路径也纯色)。
+     * <p>
+     * 缓存:形状纹理缓存键(ShapeKey)中的强度按 10% 量化(0..10 共 11 档),拖动滑条
+     * 不会按 1% 逐档爆纹理;超限由 LRU(shapeTextureCacheLimit)驱逐。
+     */
+    public static final ModConfigSpec.DoubleValue MIX_STRENGTH = BUILDER
+            .comment("Hue-mix strength percent (0-100, default 100; replaces the old itemPixelColorGlint switch).",
+                    "混色强度百分比(0-100,默认 100,替代旧 itemPixelColorGlint 开关):",
+                    "0 = 纯描边色;100 = 完整色相混合(亮度/饱和度恒定,色相取自物品像素,内缘封顶 70%)。",
+                    "仅光影兼容模式且非 GUI 生效;缓存按 10% 量化。")
+            .defineInRange("mixStrength", 100.0, 0.0, 100.0);
+
+    /**
+     * 描边不透明度百分比(10–100,默认 50 = 现行观感)。
+     * <p>
+     * 数值 = <b>内缘不透明度%</b>;外缘 = 值 × 0.4(默认 50 → 内缘 0.5/外缘 0.2,
+     * 与 v0.3.1 渐隐常量逐值等价)。展示框等硬切不透明路径(binaryAlpha)不受影响。
+     * 缓存同按 10% 量化进 ShapeKey。
+     */
+    public static final ModConfigSpec.DoubleValue OUTLINE_OPACITY = BUILDER
+            .comment("Outline opacity percent (10-100, default 50 = current look).",
+                    "描边不透明度百分比(10-100,默认 50 = 现行观感):",
+                    "数值 = 内缘不透明度;外缘 = 值 x 0.4(保持现行 0.5/0.2 的内外比例)。",
+                    "100 = 内缘完全不透明;展示框等硬切路径不受影响。")
+            .defineInRange("outlineOpacity", 50.0, 10.0, 100.0);
 
     /**
      * 盔甲/鞘翅/投掷物实体的描边是否与纹理颜色混合 (光影兼容模式)。
@@ -262,12 +314,19 @@ public final class Config {
 
     // ==================== RPG 虹灯 ====================
 
-    /** 是否启用 RPG 虹灯 (动态彩虹描边)——优先级最高。 */
+    /**
+     * 是否启用 RPG 虹灯 (动态彩虹描边)——优先级最高。
+     * <p>
+     * <b>v0.3.1</b>:虹灯已升格为<b>内置轮廓包</b>(轮廓包选择器里的「RPG 虹灯效果」
+     * 卡),本开关仅作向后兼容:未通过选择器选择任何条目时仍可单独启用;
+     * 一旦在选择器里选了具体包/内置算法,以选择器为准(单选语义)。
+     */
     public static final ModConfigSpec.BooleanValue ENABLE_RPG_RAINBOW = BUILDER
-            .comment("Enable RPG rainbow effect (dynamic rainbow outlines).",
+            .comment("Enable RPG rainbow effect (dynamic rainbow outlines; superseded by the built-in rainbow outline pack).",
                     "启用 RPG 虹灯效果 (动态彩虹描边):",
                     "true = 描边颜色随时间动态变化，形成彩虹效果 (优先级最高，覆盖所有其他颜色配置);",
-                    "false = 使用正常颜色配置。")
+                    "false = 使用正常颜色配置。",
+                    "提示: v0.3.1 起虹灯为内置轮廓包,推荐在「轮廓包 → 选择轮廓包…」中选「RPG 虹灯效果」。")
             .define("enableRPGRainbow", false);
 
     // ==================== 描边脉动 ====================
@@ -368,6 +427,18 @@ public final class Config {
                     "支持通配符：'minecraft:*' 匹配整个命名空间。不开光影时所有描边本就恒为纯色，本列表只在光影模式下生效。")
             .define("solidColorItems", "");
 
+    /**
+     * 已启用的轮廓包(v0.3.1):位于 {@code outlinepacks/} 文件夹的子目录名,逗号分隔;
+     * 列表顺序 = 优先级(越靠前越高)。配置界面「轮廓包」分类自动维护本项;选中状态
+     * 经 {@code OutlinePackManager#syncSelection} 注入 vanilla 资源包仓库(隐藏包,
+     * 不出现在原版资源包列表),JSON 定义 / outline_meta / shader 覆盖随之生效。
+     */
+    public static final ModConfigSpec.ConfigValue<String> OUTLINE_PACKS = BUILDER
+            .comment("Enabled outline packs from the 'outlinepacks' folder, comma separated; order = priority (earlier wins).",
+                    "已启用的轮廓包 (位于 outlinepacks 文件夹), 逗号分隔; 顺序 = 优先级 (越靠前越高)。",
+                    "配置界面『轮廓包』分类自动维护本项; 手改后按 F3+T 或重进世界生效。")
+            .define("outlinePacks", "");
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     private static final Logger LOGGER = LogUtils.getLogger();
@@ -386,6 +457,26 @@ public final class Config {
         }
     }
 
+    /**
+     * 存量配置迁移:旧 {@code itemPixelColorGlint=false} → {@code mixStrength=0}。
+     * <p>
+     * 仅在 {@code ModConfigEvent.Loading} 时调用(评审 #1 定论:Loading 前
+     * {@code spec.correct()} 已删除 spec 外未知键,故必须保留旧 spec 键作载体,
+     * 经 {@link #ITEM_PIXEL_COLOR_GLINT#get()} 读值)。
+     * 迁移后把旧键置回 true 作"已迁移"一次性标记,防止用户日后手动调低混色强度后
+     * 重载又被归零;显式 {@link #save()} 会派发 Reloading 事件,与本方法仅 Loading
+     * 调用的约束互斥,无递归。
+     */
+    public static void migrateLegacyMixSwitch() {
+        if (ITEM_PIXEL_COLOR_GLINT.get()) {
+            return; // true = 默认值/已迁移,无动作
+        }
+        MIX_STRENGTH.set(0.0);
+        ITEM_PIXEL_COLOR_GLINT.set(true);
+        save();
+        LOGGER.info("[Config] 已迁移旧配置 itemPixelColorGlint=false → mixStrength=0(旧键已置回 true,下一版本移除)");
+    }
+
     // ==================== 解析缓存 ====================
 
     private static volatile Integer cachedDefaultColor = null;
@@ -399,6 +490,111 @@ public final class Config {
     private static volatile int[] cachedRarityColors = null;
 
     private Config() {
+    }
+
+    /**
+     * 解析已启用的轮廓包文件夹名列表(顺序 = 优先级,越靠前越高)。
+     * <p>
+     * 过滤空段与含路径分隔符/相对路径段的非法名(防路径穿越);传入的名称若带
+     * {@code outlinepack/} 前缀(pastel 自 vanilla 仓库 id)自动剥去。
+     *
+     * @return 文件夹名列表(不含路径部分)
+     */
+    public static List<String> outlinePackNames() {
+        List<String> out = new ArrayList<>();
+        for (String part : OUTLINE_PACKS.get().split(",")) {
+            String name = part.trim();
+            if (name.startsWith("outlinepack/")) {
+                name = name.substring("outlinepack/".length()).trim();
+            }
+            if (name.isEmpty() || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.contains("..")) {
+                continue;
+            }
+            // 内置包条目不是外部文件夹,不入外部包列表(避免被当成可注入的包)
+            if (BUILTIN_PROCEDURAL.equals(name) || LEGACY_BUILTIN_PPR.equals(name) || BUILTIN_RPG_RAINBOW.equals(name)) {
+                continue;
+            }
+            if (!out.contains(name)) {
+                out.add(name);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 当前选中的轮廓包条目(原始值,未过滤)。
+     * <p>
+     * 取值域:
+     * <ul>
+     *   <li>{@link #BUILTIN_PROCEDURAL} —— 内置程序化轮廓算法(默认,无外部包覆盖);</li>
+     *   <li>{@link #BUILTIN_RPG_RAINBOW} —— 内置 RPG 虹灯算法;</li>
+     *   <li>其他 —— outlinepacks/ 内的文件夹名(外部轮廓包)。</li>
+     * </ul>
+     * 旧配置(空字符串)按 {@link #BUILTIN_PROCEDURAL} 处理;旧条目名
+     * {@link #LEGACY_BUILTIN_PPR} 迁移为新名(见 {@link #normalizePackEntry})。
+     *
+     * @return 当前条目名;未设置返回 {@link #BUILTIN_PROCEDURAL}
+     */
+    public static String outlinePackEntry() {
+        return normalizePackEntry(OUTLINE_PACKS.get().trim());
+    }
+
+    /**
+     * 条目名归一化:旧条目名 "_builtin_ppr" → {@link #BUILTIN_PROCEDURAL}(旧配置
+     * 无缝迁移,不回写配置文件);其余原样返回(含空串与外部包名)。
+     */
+    private static String normalizePackEntry(String raw) {
+        if (LEGACY_BUILTIN_PPR.equals(raw)) {
+            return BUILTIN_PROCEDURAL;
+        }
+        return raw;
+    }
+
+    /**
+     * RPG 虹灯模式是否生效(v0.3.1:虹灯升格为内置轮廓包)。
+     * <p>
+     * 判定顺序:
+     * <ol>
+     *   <li>选中内置 RPG 虹灯包 → 生效;</li>
+     *   <li>选中任一外部轮廓包或显式内置程序化轮廓包 → 不生效(选择器单选语义:包之间互斥);</li>
+     *   <li>未做任何选择(旧配置为空)→ 跟随 {@link #ENABLE_RPG_RAINBOW} 开关(向后兼容)。</li>
+     * </ol>
+     *
+     * @return true = 描边走动态彩虹色
+     */
+    public static boolean rainbowModeActive() {
+        String raw = OUTLINE_PACKS.get().trim();
+        if (raw.isEmpty()) {
+            // 旧配置(未通过选择器选择过)→ 跟随开关,向后兼容
+            return ENABLE_RPG_RAINBOW.get();
+        }
+        return BUILTIN_RPG_RAINBOW.equals(outlinePackEntry());
+    }
+
+    /**
+     * 设置当前选中的轮廓包条目(单选语义)。
+     *
+     * @param entry 内置包名或外部包文件夹名
+     */
+    public static void setOutlinePackEntry(String entry) {
+        OUTLINE_PACKS.set(entry == null || entry.isEmpty() ? BUILTIN_PROCEDURAL : entry);
+    }
+
+    /**
+     * 配置界面「轮廓包」勾选切换:更新 OUTLINE_PACKS 字符串。
+     * <p>
+     * 新启用的包插入列表首位 = 最高优先级(最近一次勾选的包覆盖先前的)。
+     *
+     * @param name    轮廓包文件夹名
+     * @param enabled true = 启用,false = 停用
+     */
+    public static void toggleOutlinePack(String name, boolean enabled) {
+        List<String> names = new ArrayList<>(outlinePackNames());
+        names.remove(name);
+        if (enabled) {
+            names.add(0, name);
+        }
+        OUTLINE_PACKS.set(String.join(",", names));
     }
 
     /** 配置重载后调用，清空解析缓存。 */

@@ -59,7 +59,8 @@ public abstract class ElytraLayerMixin {
         if (!stack.is(Items.ELYTRA) || !stack.hasFoil()) {
             return;
         }
-        int color = ColorResolver.resolve(stack);
+        // 预览覆盖(round 2,轮廓包预览屏):非预览 = 原路径(逐值不变)
+        int color = OutlineRenderer.previewColorOrResolve(stack);
         if (color == -1) {
             return;
         }

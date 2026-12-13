@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!DOCTYPE suppressions PUBLIC
+        "-//Checkstyle//DTD SuppressionFilter Configuration 1.2//EN"
+        "https://checkstyle.org/dtds/suppressions_1_2.dtd">
+<!-- MethodLength 存量债务基线（2026-12-06 建立）。
+     政策：只豁免下列既有超长方法，新代码一律由 MethodLength(50) 拦截；
+     既有方法重构拆分后，对应条目必须删除（基线只减不增）。 -->
+<suppressions>
+    <suppress checks="MethodLength" files="HumanoidArmorLayerMixin.java" lines="105"/>
+    <suppress checks="MethodLength" files="ItemRendererMixin.java" lines="50"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="234"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="740"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1103"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1179"/>
+    <suppress checks="MethodLength" files="GeoOutline.java" lines="206"/>
+    <suppress checks="MethodLength" files="GeoOutline.java" lines="515"/>
+    <suppress checks="MethodLength" files="GeoOutline.java" lines="902"/>
+    <suppress checks="MethodLength" files="LionfishOutline.java" lines="243"/>
+</suppressions>

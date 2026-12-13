@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 import com.enchantedoutlines.mod.EnchantedOutlines;
+import com.enchantedoutlines.mod.platform.Platform;
 import com.enchantedoutlines.mod.config.Config;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.shaders.Uniform;
@@ -25,7 +26,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.Model;
 import net.minecraft.client.model.geom.ModelPart;
-import net.minecraft.client.renderer.BlockEntityWithoutLevelRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
@@ -37,6 +37,7 @@ import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.server.packs.resources.ResourceProvider;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelManager;
@@ -49,12 +50,9 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.phys.Vec3;
 
-import net.neoforged.neoforge.client.extensions.common.IClientItemExtensions;
 
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -182,6 +180,109 @@ public final class OutlineRenderer {
     private static final ThreadLocal<ResourceLocation> CURRENT_OUTLINED_ITEM = new ThreadLocal<>();
 
     /**
+     * 轮廓包选择界面「内置卡实时预览」标记(ThreadLocal,markPreview/clearPreview
+     * 窗口内生效,计划 2.4)。PREVIEW_COLOR 覆盖 GuiGraphicsMixin 的取色
+     * (previewColorOrResolve)—— 预览物品(钻石剑)未附魔,ColorResolver 会返回
+     * -1,必须覆盖才有描边;PREVIEW_ANIMATED 驱动扁平/3D 路径的 animated 判定 →
+     * 虹灯卡预览走"白色烘培 + 顶点色"缓存稳定路径,逐帧变色不爆形状纹理缓存。
+     */
+    /** 预览着色器程序名(唯一化,评审 #1:同名会命中 Program 静态缓存导致热加载失效)。 */
+    private static final String PREVIEW_SHADER_NAME = "outline_preview";
+
+    private static final ThreadLocal<Integer> PREVIEW_COLOR = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> PREVIEW_ANIMATED = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    /**
+     * 进入预览窗口(内置卡逐帧调用):覆盖描边取色并可选动画色语义。
+     *
+     * @param color    预览描边色(ARGB);null = 不覆盖(走正常取色)
+     * @param animated true = 按"动画色物品"处理(白色烘培 + 顶点色)
+     */
+    public static void markPreview(Integer color, boolean animated) {
+        PREVIEW_COLOR.set(color);
+        PREVIEW_ANIMATED.set(animated);
+    }
+
+    /** 退出预览窗口(finally 清除,与 CURRENT_OUTLINED_ITEM 同款纪律)。 */
+    public static void clearPreview() {
+        PREVIEW_COLOR.remove();
+        PREVIEW_ANIMATED.set(Boolean.FALSE);
+        PREVIEW_THICKNESS.remove();
+        PREVIEW_ARMOR_THICKNESS.remove();
+    }
+
+    /** 预览厚度覆盖(预览屏热加载:扁平/盔甲分别设;null = 跟随正常取值链)。 */
+    private static final ThreadLocal<Float> PREVIEW_THICKNESS = new ThreadLocal<>();
+    private static final ThreadLocal<Float> PREVIEW_ARMOR_THICKNESS = new ThreadLocal<>();
+
+    /** 标记扁平预览厚度(被预览包 def.thickness 或全局滑条;clearPreview 统一清)。 */
+    public static void markPreviewThickness(float thickness) {
+        PREVIEW_THICKNESS.set(thickness);
+    }
+
+    /** 标记盔甲预览厚度(同上)。 */
+    public static void markPreviewArmorThickness(float thickness) {
+        PREVIEW_ARMOR_THICKNESS.set(thickness);
+    }
+
+    /** 预览厚度覆盖(ColorResolver.thickness 优先读);null = 无覆盖。 */
+    public static Float previewThicknessOverride() {
+        return PREVIEW_THICKNESS.get();
+    }
+
+    /** 预览盔甲厚度覆盖(ColorResolver.armorThickness 优先读);null = 无覆盖。 */
+    public static Float previewArmorThicknessOverride() {
+        return PREVIEW_ARMOR_THICKNESS.get();
+    }
+
+    /**
+     * 逐帧动画色判定(2026-12-06 扩展):逐物品资源包 cycle 定义、RPG 虹灯,或
+     * 资源包级 fallbackCycle(已由效果系统一期移除) 声明(shader 覆盖包的光影
+     * 兼容近似,对全部描边物品全局生效)。
+     * <p>
+     * 动画色逐帧连续变化,所有动画判定点必须走"形状纹理烘白(缓存键恒定)+
+     * 颜色经顶点色传入"路径,并跳过混色/原纹理采样 —— 否则:(a)烘焙色入缓存键,
+     * 按帧重读 PNG + 重烘 + 注册纹理(爆炸);(b)原纹理 RGB 相乘把动画色调制淹没
+     * (2026-12-06 实机反馈:cosmic 包 fallbackCycle 下盔甲描边呈"内置观感"的根因)。
+     *
+     * @param itemId 物品注册 id(可为 null:null 恒不命中逐物品定义,全局判定仍生效)
+     * @return true = 描边色逐帧变化,须走烘白 + 顶点色路径
+     */
+    private static boolean isAnimatedColor(ResourceLocation itemId) {
+        return OutlineResources.isAnimated(itemId)
+                || Config.rainbowModeActive()
+                || OutlinePackMeta.effect() != null;
+    }
+
+    /**
+     * 动画色判定(含配置界面预览标记):仅供扁平/3D 绘制路径使用
+     * (PREVIEW_ANIMATED 驱动预览物品的白色烘培 + 顶点色语义)。
+     *
+     * @param itemId 物品注册 id
+     * @return true = 按动画色物品处理
+     */
+    private static boolean isAnimatedColorWithPreview(ResourceLocation itemId) {
+        return isAnimatedColor(itemId) || Boolean.TRUE.equals(PREVIEW_ANIMATED.get());
+    }
+
+    /** 当前是否处于轮廓包预览窗口(供 GuiGraphicsMixin 放行主菜单的 entity==null 预览)。 */
+    public static boolean isPreviewRender() {
+        return PREVIEW_COLOR.get() != null;
+    }
+
+    /**
+     * 预览取色:预览窗口内返回覆盖色;否则正常解析
+     * ({@link ColorResolver#resolve})。
+     *
+     * @param stack 当前物品
+     * @return 描边 ARGB;-1 = 不描边
+     */
+    public static int previewColorOrResolve(ItemStack stack) {
+        Integer color = PREVIEW_COLOR.get();
+        return color != null ? color : ColorResolver.resolve(stack);
+    }
+
+    /**
      * 设置当前正在描边的物品(各 mixin 入口调用)。
      *
      * @param stack 正在描边的物品栈(空栈按 AIR 处理,不报错)
@@ -257,8 +358,10 @@ public final class OutlineRenderer {
     static final float ARMOR_REF_DIAG = 0.468f;
 
     /**
-     * 4 个对角偏移方向(扁平描边专用,2026-10-02 统合自 Enchantment Glint Outline
-     * 的 thickenQuad 思路,替代旧 8 方向;扁平物品与 v2.1 平坦捕获几何共用)。
+     * 4 个对角偏移方向(BEWLR v2.1 平坦捕获几何专用;扁平标准描边自 2026-12-13 起
+     * 改用轮廓膨胀 + 单份放大 quad,不再使用本表 —— 见铁律 3.5)。
+     * <p>
+     * 2026-10-02 统合自 Enchantment Glint Outline 的 thickenQuad 思路,替代旧 8 方向。
      * <p>
      * <b>为什么 4 对角就够:</b>对角拷贝(位移 (±t,±t))在任一轴上的范围
      * [min+t, max+t] 与基向拷贝(位移 (0,±t))的 [min, max]+t <b>完全一致</b>
@@ -302,6 +405,20 @@ public final class OutlineRenderer {
      * 而 3D 几何壳路径颜色全在顶点色里 —— 用该 uniform 区分(见 fsh)。
      */
     private volatile Uniform outlineBlendUniform;
+    // 效果系统 uniform(2026-12-06,资源包 effect 声明 → 参数化星空)
+    private volatile Uniform effectModeUniform;
+    private final Uniform[] effectColorUniforms = new Uniform[4];
+    private volatile Uniform effectParamsUniform;
+
+    /**
+     * 内置预览专用着色器实例(与 outlineShader 同源同文件,但由 RegisterShadersEvent
+     * 从<b>模组自身 classpath</b> 编译,不经资源包覆盖)。null = 注册失败,内置预览
+     * 回退当前活跃着色器(activeGuiShader 兜底)。
+     */
+    private volatile ShaderInstance previewShader;
+    private volatile Uniform previewAlphaBoostUniform;
+    private volatile Uniform previewCutoutUniform;
+    private volatile Uniform previewBlendUniform;
 
     /**
      * 描边专用缓冲源。独立于 GuiGraphics.bufferSource(),渲染完立即 endBatch →
@@ -372,9 +489,16 @@ public final class OutlineRenderer {
      */
     private final Map<BakedModel, ModelGeometry> modelGeometryCache = new WeakHashMap<>();
 
-    /** 形状纹理缓存键:物品贴图 + 描边色(RGB) + 是否压暗曝光 + 是否混物体贴图色 + 帧格索引(序列纹理帧感知,2026-10-25) + alpha 二值化(2026-11-01,展示框不透明)。 */
-    private record ShapeKey(ResourceLocation spriteName, int color, boolean reduceExposure, boolean mix, int frame,
-                            boolean binaryAlpha) {
+    /**
+     * 形状纹理缓存键:物品贴图 + 描边色(RGB) + 是否压暗曝光 + 量化混色强度(0..10,
+     * 0=纯色) + 帧格索引(序列纹理帧感知,2026-10-25) + alpha 二值化(2026-11-01,
+     * 展示框不透明) + 量化不透明度(1..10,0=硬切路径不适用)。
+     * <p>
+     * 强度/不透明度按 10% 量化(2026-12-06「混色强度/描边不透明度」滑条):拖动
+     * 最多 11 档/键,防逐 1% 爆纹理;超限由 LRU(shapeTextureCacheLimit)驱逐。
+     */
+    private record ShapeKey(ResourceLocation spriteName, int color, boolean reduceExposure, int mixStrengthQ,
+                            int frame, boolean binaryAlpha, int opacityQ, int starfieldFrame, int dilate) {
     }
 
     /**
@@ -463,8 +587,8 @@ public final class OutlineRenderer {
      *   <li>盾牌/三叉戟近似盒模型:盒顶点 UV 是方块图集 stone 精灵的 UV,若采样
      *       BLOCK_SHEET 会被光影误判为方块材质(盾/三叉戟"反射四周方块纹理");
      *       纯白独立纹理 → 无方块材质反查,且 1×1 纹理任意 UV 采样结果相同;</li>
-     *   <li>扁平物品(剑/弓/工具)在关闭"附魔光效混合物品颜色"
-     *       (Config.ITEM_PIXEL_COLOR_GLINT=false)时:纯白 → 纯描边色,但失去
+     *   <li>扁平物品(剑/弓/工具)在混色强度为 0(纯色,旧混色开关语义已由
+     *       配置 mixStrength 接管)时:纯白 → 纯描边色,但失去
      *       贴图形状(矩形轮廓)。</li>
      * </ul>
      */
@@ -474,25 +598,65 @@ public final class OutlineRenderer {
     /**
      * 世界渲染是否需走<b>内置 shader 兼容路径</b>的判断逻辑。
      * <p>
-     * 光影(Iris/Oculus)接管世界渲染后,自定义 core shader 的行为由 Iris 的
-     * {@code iris$shouldSkipThis} 决定:默认配置 {@code allowUnknownShaders=false} 时,
-     * 光影激活状态下未知(非 vanilla)shader 的<b>绘制会被 Iris 完全跳过</b>
-     * → 描边被渲染为透明。因此:
+     * <b>2026-12-07 修订(手持描边光影下时隐时现的根因)</b>:原判定为
+     * {@code isShaderPackInUse() && !isUnknownShadersAllowed()},即"Iris 允许未知
+     * shader 时继续用自定义 core shader"。实机证明该分支在 Photon 等 deferred
+     * 光影下<b>必然闪烁</b>:
      * <ul>
-     *   <li>光影<b>未激活</b>(未装 Iris、装了但没开光影包)→ 自定义 shader 原样工作,
-     *       效果最佳(alpha boost / cutout / 发光全保留);</li>
-     *   <li>光影激活且 {@code allowUnknownShaders=true}(用户已在 iris.properties 开启
-     *       "允许未知着色器")→ 自定义 shader 可渲染到主 framebuffer,同样完美;</li>
-     *   <li>光影激活且 {@code allowUnknownShaders=false}(默认)→ 自定义 shader 被跳过,
-     *       世界路径改用内置 {@code entity_translucent_emissive} shader 构造的 RenderType
-     *       (见 {@link #worldEmissiveOutlineRenderType()})。</li>
+     *   <li>Iris 对未知 shader 不跳过时,{@code MixinShaderInstance.onTail} 会把渲染
+     *       目标绑回 Iris 的 gbuffer framebuffer({@code bindDefault()});</li>
+     *   <li>而 {@code outline.fsh} 只有<b>一个</b>输出(location 0)→ 只写
+     *       colortex0,colortex1..N(法线/光照/材质 ID)保留上一次地形/实体绘制的
+     *       <b>脏数据</b>;</li>
+     *   <li>光影包 composite 读这些脏数据算光照 → 描边像素结果随视角/背景跳变,
+     *       表现为"时隐时现闪烁"(第一/第三人称均如此,不开光影正常)。</li>
      * </ul>
+     * 因此:光影激活时<b>恒走内置 emissive 通道</b>(vanilla
+     * {@code entity_translucent_emissive} 被 Iris 替换为 gbuffer 程序,写完整
+     * gbuffer),不再参考 {@code allowUnknownShaders} —— 该开关在 Iris 侧
+     * ({@code config/iris.properties}),模组配置无法覆盖,正是"所有配置项都修不好"
+     * 的原因。
+     * <p>
+     * <b>无开关、全自动</b>(2026-12-13 用户决策):旧实验开关 {@code irisShaderCompat}
+     * 已删除 —— 它在光影下开启必闪,而且当时不在配置界面里,玩家无处关闭。现在
+     * 判定只看 Iris 是否真的在用光影包,玩家零配置。
+     * <p>
      * GUI 渲染不经光影,始终用自定义 shader。
      * <p>
      * ⚠️ 本方法是<b>渲染热路径</b>(每帧每格/每槽位调用),结果按 500ms 间隔缓存:
      * 不要改成每次实时反射检测(两次 invoke 开销大);切换光影包最多延迟半秒生效,
      * 可接受(AGENTS.md #5)。
      */
+    /**
+     * 描边路径异常节流日志(5s/路径#物品,常驻诊断 2026-12-06)。
+     * <p>
+     * 世界/手持/盔甲描边入口均用 {@code catch (Throwable)} 兜底(描边是附加效果,
+     * 绝不能影响本体渲染)—— 但静默吞异常曾让 {@code IllegalClassLoadError}
+     * 导致"世界描边全消失"完全无从定位(事故见 {@code IrisShaderCompat} 旧 javadoc,
+     * 该类已随 irisShaderCompat 开关删除,事故记录见 AGENTS.md 铁律 6.10)。
+     * 因此异常一律记录 warn(节流,低频事件不刷屏):用户报障附 latest.log 即可定位。
+     *
+     * @param path  描边路径(hand/armor/itemrender/bewlr...)
+     * @param item  物品(用于分键节流与定位)
+     * @param t     被吞掉的异常
+     */
+    public static void logOutlineFailure(String path, Object item, Throwable t) {
+        String key = path + "#" + item;
+        long now = System.currentTimeMillis();
+        Long last = FAILURE_LOG_LAST.get(key);
+        if (last != null && now - last < 5000L) {
+            return;
+        }
+        FAILURE_LOG_LAST.put(key, now);
+        EnchantedOutlines.LOGGER.warn(
+                "[Enchanted Outlines] 描边渲染失败(已静默跳过,本体渲染不受影响): path={} item={} err={}",
+                path, item, t.toString());
+    }
+
+    /** 失败日志节流表(路径#物品 -> 上次时间戳)。 */
+    private static final java.util.Map<String, Long> FAILURE_LOG_LAST =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private boolean needVanillaShaderFallback() {
         // ⚠️ GUI 渲染不经光影,始终用自定义 shader:背包/容器/快捷栏等 GuiGraphics
         // 物品渲染期间,即使光影激活也绝不 fallback —— fallback 的 emissive RenderType
@@ -507,10 +671,41 @@ public final class OutlineRenderer {
         // Iris 光影包切换不频繁,500ms 刷新一次即可;切换后最多延迟半秒生效。
         long now = System.currentTimeMillis();
         if (now - lastShaderStateCheck >= SHADER_STATE_REFRESH_MS) {
-            cachedNeedVanillaShaderFallback = isShaderPackInUse() && !isUnknownShadersAllowed();
+            // 光影激活 → 恒 fallback 到内置 emissive 通道(2026-12-07)。
+            // allowUnknownShaders 只作为诊断信息记录,不再参与判定。
+            boolean inUse = isShaderPackInUse();
+            boolean allowUnknown = isUnknownShadersAllowed();
+            cachedNeedVanillaShaderFallback = inUse;
             lastShaderStateCheck = now;
+            logShaderStateOnce(inUse, allowUnknown);
         }
         return cachedNeedVanillaShaderFallback;
+    }
+
+    /** 上次记录的光影状态(bit0=shaderPackInUse, bit1=allowUnknownShaders;-1 = 未记录)。 */
+    private static int lastLoggedShaderState = -1;
+
+    /**
+     * 光影状态变化时打一条常驻诊断日志(切换光影包/开关的瞬间各一条,不刷屏)。
+     * <p>
+     * 用户报障时 latest.log 里直接能看到"当前走的是哪条描边通道",避免再次出现
+     * "所有配置项都试过但看不出走的哪条路径"的排查黑洞。未安装 Iris 时不打印。
+     *
+     * @param inUse        光影是否激活
+     * @param allowUnknown Iris 是否允许未知 shader(仅诊断,不影响判定)
+     */
+    private static void logShaderStateOnce(boolean inUse, boolean allowUnknown) {
+        if (IRIS_API_INSTANCE == null) {
+            return; // 未安装 Iris:无光影概念,不产生日志噪音
+        }
+        int state = (inUse ? 1 : 0) | (allowUnknown ? 2 : 0);
+        if (state == lastLoggedShaderState) {
+            return;
+        }
+        lastLoggedShaderState = state;
+        EnchantedOutlines.LOGGER.info(
+                "[Enchanted Outlines] 光影状态: shaderPackInUse={} allowUnknownShaders={} → 世界/手持描边走{}",
+                inUse, allowUnknown, inUse ? "内置 emissive 兼容通道" : "自定义描边着色器");
     }
 
     /** 反射缓存的 IrisApi 单例(无 Iris 时为 null)。 */
@@ -541,6 +736,7 @@ public final class OutlineRenderer {
 
     /** 缓存的上次 {@link #needVanillaShaderFallback} 检测结果。 */
     private static boolean cachedNeedVanillaShaderFallback = false;
+
 
     /** 反射获取 IrisApi 单例(getInstance 静态方法)。失败(未装 Iris)返回 null。 */
     private static Object resolveIrisApiInstance() {
@@ -602,10 +798,12 @@ public final class OutlineRenderer {
     /**
      * Iris 是否允许未知 shader 渲染(iris.properties 的 allowUnknownShaders)。
      * <p>
-     * 默认 false:自定义 core shader 在光影激活时被 Iris 跳过绘制(透明)。
-     * 玩家手动开启后,自定义描边 shader 可渲染到主 framebuffer,效果与无光影一致。
+     * <b>2026-12-07 起仅用于诊断日志</b>,不再参与 {@link #needVanillaShaderFallback}
+     * 判定:该开关为 true 时 Iris 会放行 EO 的自定义 shader,但绘制目标会被绑回
+     * gbuffer,而单输出 shader 写不完整 gbuffer → 光影 composite 读到脏数据 → 闪烁。
+     * 详见 {@link #needVanillaShaderFallback} 的 javadoc。
      *
-     * @return true = 允许,自定义 shader 可用
+     * @return true = Iris 允许未知 shader(描边仍走内置 emissive 通道)
      */
     private static boolean isUnknownShadersAllowed() {
         try {
@@ -627,10 +825,75 @@ public final class OutlineRenderer {
         this.outlineAlphaBoostUniform = shader != null ? shader.getUniform("OutlineAlphaBoost") : null;
         this.outlineCutoutUniform = shader != null ? shader.getUniform("OutlineCutout") : null;
         this.outlineBlendUniform = shader != null ? shader.getUniform("OutlineBlend") : null;
+        // 效果系统 uniform(旧覆盖包 shader 未声明时 getUniform 返回 null → 跳过)
+        this.effectModeUniform = shader != null ? shader.getUniform("EffectMode") : null;
+        for (int i = 0; i < 4; i++) {
+            this.effectColorUniforms[i] = shader != null
+                    ? shader.getUniform("EffectColor" + i) : null;
+        }
+        this.effectParamsUniform = shader != null ? shader.getUniform("EffectParams") : null;
+
         // 资源重载(F3+T 触发 RegisterShadersEvent)时,TextureManager 已销毁全部注册纹理,
         // 全部缓存(形状纹理/亮度/RenderType/近似模型)一并失效 → 清空以便按需重建
         // (AGENTS.md #7:缓存不随资源重载清理会导致"退出服务器重进渲染错误"等脏状态)。
         invalidateCaches();
+    }
+
+    /**
+     * 内置预览着色器加载回调(与 {@link #setOutlineShader} 同款;由
+     * EnchantedOutlinesClient 在 RegisterShadersEvent 里从模组自身 classpath
+     * 编译并注册 —— 不经资源包覆盖,内置预览不受已加载包的 shader 影响)。
+     */
+    /**
+     * 编译并安装预览着色器(预览屏打开时,渲染线程;评审 #1:程序名唯一化
+     * {@code outline_preview},provider 负责把 json 的 vertex/fragment 改写到该名,
+     * 绕开 Program.getOrCreate 的同名静态缓存 —— 否则热加载静默复用主程序)。
+     * 编译失败(含 JsonParseException 等运行时异常,评审 #3)回退活跃着色器并留痕。
+     *
+     * @param provider 预览资源源(被预览包/模组 classpath 优先,当前栈兜底)
+     */
+    public void compilePreviewShader(ResourceProvider provider) {
+        closePreviewShader();
+        try {
+            ShaderInstance shader = new ShaderInstance(provider,
+                    Platform.id(EnchantedOutlines.MODID, PREVIEW_SHADER_NAME), DefaultVertexFormat.NEW_ENTITY);
+            this.previewShader = shader;
+            this.previewAlphaBoostUniform = shader.getUniform("OutlineAlphaBoost");
+            this.previewCutoutUniform = shader.getUniform("OutlineCutout");
+            this.previewBlendUniform = shader.getUniform("OutlineBlend");
+            EnchantedOutlines.LOGGER.info("[OutlineRenderer] 预览着色器已热加载: {}", PREVIEW_SHADER_NAME);
+        } catch (Exception e) {
+            EnchantedOutlines.LOGGER.warn("[OutlineRenderer] 预览着色器热加载失败, 回退活跃着色器: {}", e.getMessage());
+            closePreviewShader();
+        }
+    }
+
+    /** 释放预览着色器(GL 程序 close;资源重载挂钩与预览屏 removed() 调用)。 */
+    public void closePreviewShader() {
+        if (this.previewShader != null) {
+            try {
+                this.previewShader.close();
+            } catch (Throwable ignored) {
+                // close 失败不影响后续(实例引用随即置空)
+            }
+        }
+        this.previewShader = null;
+        this.previewAlphaBoostUniform = null;
+        this.previewCutoutUniform = null;
+        this.previewBlendUniform = null;
+    }
+
+    /** 预览着色器槽位是否已热装(渲染期间活跃)。 */
+    public boolean isPreviewShaderActive() {
+        return this.previewShader != null;
+    }
+
+    /**
+     * GUI/描边 RenderType 当前应绑定的着色器:预览热加载窗口返回被预览包的
+     * 着色器(以轮廓包为准),其余返回常规描边着色器。
+     */
+    private ShaderInstance activeGuiShader() {
+        return this.previewShader != null ? this.previewShader : this.outlineShader;
     }
 
     /**
@@ -649,14 +912,14 @@ public final class OutlineRenderer {
      * </ul>
      */
     public void invalidateCaches() {
-        this.shapeTextures.clear();
-        this.animFrameTextures.clear(); // BUG1:序列图首帧烘焙纹理(动态纹理随重载失效)
+        this.shapeTextures.clear();        this.animFrameTextures.clear(); // BUG1:序列图首帧烘焙纹理(动态纹理随重载失效)
         this.spriteFrameTracker.clear(); // 帧感知:精灵重载后 contents 为新实例,旧记录随弱引用回收,显式清理兜底
         this.lumaCache.clear();
         this.worldOutlineRenderTypes.clear();
         this.armorRenderTypes.clear();
         this.guiShapeRenderTypes.clear();
         this.handOutlineRenderType = null;
+        this.handOutlinePureRenderType = null;
         this.shieldModel = null;
         this.shieldTransforms = null;
         this.tridentModel = null;
@@ -701,16 +964,46 @@ public final class OutlineRenderer {
         if (shader == null) {
             return;
         }
+        // 内置预览专用实例同步设置(同 uniform 契约,见 setOutlineBuiltinShader)
+        if (this.previewShader != null) {
+            Uniform builtin = this.previewAlphaBoostUniform;
+            if (builtin != null) {
+                builtin.set(pulseModulated(boost));
+            }
+        }
         // 各渲染路径默认半透明 → 重置 cutout;需要不透明的路径(物品展示框)在 boost
         // 之后再用 setOutlineCutout(true) 覆盖(见 renderHandOutline 6 参重载)。
         setOutlineCutout(false);
         // 默认不混入贴图 RGB:3D 几何壳颜色全在顶点色里;扁平形状纹理/盔甲混色路径
         // 在各自绘制前用 setOutlineBlend(1) 覆盖。
         setOutlineBlend(0.0f);
+        setEffectUniforms();
         Uniform uniform = this.outlineAlphaBoostUniform;
         if (uniform != null) {
             uniform.set(pulseModulated(boost));
         }
+    }
+
+    /**
+     * 效果系统 uniform 喂入(2026-12-06):OutlinePackMeta.effect() 声明 →
+     * mode=1 + palette 4 色 + 参数(density/size/twinkle/period)。本方法经
+     * {@link #setOutlineAlphaBoost}(全部描边绘制路径的公共入口)每次绘制
+     * 前调用;无声明时 mode=0(fsh 原路径,行为逐位不变)。palette 不足 4 色
+     * 时用首色补齐(fsh 按 4 相插值,1~3 色 palette 循环仍平滑)。
+     */
+    private void setEffectUniforms() {
+        if (this.effectModeUniform == null) {
+            return;
+        }
+        OutlineEffect effect = OutlineEffectConverter.current();
+        if (effect == null) {
+            OutlineEffectConverter.uploadGpu(this.effectModeUniform, this.effectColorUniforms,
+                    this.effectParamsUniform, 0f, 0f, 0f, 0f);
+            return;
+        }
+        OutlineEffectConverter.uploadGpu(this.effectModeUniform, this.effectColorUniforms,
+                this.effectParamsUniform, effect.starDensity(), effect.starSize(),
+                effect.twinkleSec(), Math.max(1f, effect.colorCycle().periodTicks()));
     }
 
     /**
@@ -753,6 +1046,13 @@ public final class OutlineRenderer {
         if (uniform != null) {
             uniform.set(opaque ? 1.0f : 0.0f);
         }
+        // 内置预览专用实例同步设置(同 uniform 契约,见 setOutlineBuiltinShader)
+        if (this.previewShader != null) {
+            Uniform builtin = this.previewCutoutUniform;
+            if (builtin != null) {
+                builtin.set(opaque ? 1.0f : 0.0f);
+            }
+        }
     }
 
     /**
@@ -777,6 +1077,13 @@ public final class OutlineRenderer {
         Uniform uniform = this.outlineBlendUniform;
         if (uniform != null) {
             uniform.set(blend);
+        }
+        // 内置预览专用实例同步设置(同 uniform 契约,见 setOutlineBuiltinShader)
+        if (this.previewShader != null) {
+            Uniform builtin = this.previewBlendUniform;
+            if (builtin != null) {
+                builtin.set(blend);
+            }
         }
     }
 
@@ -908,6 +1215,15 @@ public final class OutlineRenderer {
         final float luma;
         /** 是否全部 quad 使用 stone 精灵(盾牌/三叉戟盒模型,光影 fallback 下恒纯白纯色)。 */
         final boolean allStone;
+        /**
+         * 每个 sprite 在模型空间的 XY 包围盒 `{minX,minY,maxX,maxY}`
+         * (轮廓膨胀描边的顶点外扩基准,2026-12-13)。
+         * <p>
+         * 膨胀描边把整张 quad 按包围盒中心<b>逐轴等比放大</b> pad 个 texel,
+         * UV 同时映射到带 padding 的纹理,于是描边形状 = 贴图 alpha 的像素膨胀
+         * (不再是整张 quad 平移副本)。
+         */
+        final Map<TextureAtlasSprite, float[]> spriteBounds;
 
         ModelGeometry(BakedModel model) {
             this.quads = collectQuads(model);
@@ -922,7 +1238,36 @@ public final class OutlineRenderer {
             this.spriteQuadIndices = spriteIndices;
             this.luma = mainSpriteLuma(quads);
             this.allStone = usesOnlyStoneSprite(quads);
+            this.spriteBounds = spriteBounds(quads);
         }
+    }
+
+    /**
+     * 计算每个 sprite 的模型空间 XY 包围盒(膨胀描边顶点外扩用)。
+     *
+     * @param quads 模型全部 quad
+     * @return sprite → `{minX,minY,maxX,maxY}`
+     */
+    private static Map<TextureAtlasSprite, float[]> spriteBounds(List<BakedQuad> quads) {
+        Map<TextureAtlasSprite, float[]> out = new LinkedHashMap<>();
+        for (BakedQuad quad : quads) {
+            TextureAtlasSprite sprite = quad.getSprite();
+            if (sprite == null) {
+                continue;
+            }
+            float[] box = out.computeIfAbsent(sprite, k -> new float[] {
+                    Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE });
+            int[] v = quad.getVertices();
+            for (int i = 0; i + 8 <= v.length; i += 8) {
+                float x = Float.intBitsToFloat(v[i]);
+                float y = Float.intBitsToFloat(v[i + 1]);
+                box[0] = Math.min(box[0], x);
+                box[1] = Math.min(box[1], y);
+                box[2] = Math.max(box[2], x);
+                box[3] = Math.max(box[3], y);
+            }
+        }
+        return out;
     }
 
     /**
@@ -1084,76 +1429,45 @@ public final class OutlineRenderer {
             return;
         }
         int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        // 动画色物品(资源包 cycle 定义 / RPG 虹灯内置包):色相逐帧变化,
+        // 与物品贴图混色无意义(2026-12-05 修复"虹灯 × 物品贴图 = 过度渗透发暗"),
+        // 与扁平路径的 animated 语义对齐 —— 3D 一律走纯色(WHITE 采样)。
+        boolean animated = isAnimatedColorWithPreview(currentOutlinedItem());
 
-        // 光影兼容:自定义 shader 在"光影激活 + 不允许未知 shader"时被 Iris 跳过绘制
-        // (透明),必须改用内置 emissive shader 的 RenderType。光影未激活或玩家已开启
-        // allowUnknownShaders 时,继续用自定义描边 shader(alpha boost / cutout 全保留)。
-        //   - 扁平物品(剑/弓/工具)开混色:BLOCK_SHEET 保留物品贴图 alpha 遮罩(形状),
-        //     颜色 = 描边色 × 物品贴图像素色(混合,见 Config.ITEM_PIXEL_COLOR_GLINT);
-        //   - 扁平物品关混色:走 renderFlatPureColorShape —— CPU 读取贴图 alpha 生成
-        //     "描边色形状纹理",纯描边色 + 物品形状(不再矩形);
-        //   - 3D 物品(方块等)开混色:BLOCK_SHEET(方块贴图颜色 × 描边色,形状由几何外扩);
-        //   - 3D 物品关混色:纯白纹理(纯描边色,形状仍由几何外扩决定,不退化);
-        //   - 盾牌/三叉戟近似盒模型:全部 quads 用 stone 精灵,采样 BLOCK_SHEET 会被
-        //     Iris 误判为方块材质(反射方块纹理)且 stone 灰把描边色染暗 → 恒纯白纯色。
-        // 展示框(FIXED,opaque=true)在光影 fallback 下的不透明实现(2026-11-01 v2):
-        // 内置 emissive 不认 OutlineCutout uniform,半透明描边在明亮场景几乎不可见。
-        // v1 曾改走原版 cutout shader 硬切变体 —— 实测 Iris 下完全不可见(弃用);
-        // v2 改为 emissive 通道 + alpha 二值化:扁平形状纹理 a>0 全顶满(binaryAlpha)、
-        // 3D 恒纯白纹理(alpha=1),translucent 混合下轮廓内完全不透明、轮廓外全透明。
-        // 手持/掉落物(opaque=false)保持 emissive 半透明发光。
+        // 光影兼容:自定义 shader 在 Iris 下被跳过 → 改用内置 emissive 通道;
+        // 纯色只能靠"烘白/描边色形状纹理 + 顶点色"表达(emissive 无法屏蔽 texel.rgb)。
+        // 展示框(opaque=true)走 alpha 二值化(hard cut),手持/掉落物保持半透明发光。
+        // 扁平物品的形状来源见铁律 3.5(轮廓膨胀 + 单份放大 quad)。
         // ⚠️ 形状算法是"统一轮廓"设计(AGENTS.md #3):下方各分支只换"采样纹理"与
         // "几何算法"的既定组合,不得拆分/替换形状来源 —— 扁平=形状纹理、
         // 3D=顶点法线外扩、盔甲/鞘翅/投掷物=逐 cube 放大壳,保持 v0.1.2 语义。
         boolean fallback = needVanillaShaderFallback();
-        if (fallback && !model.isGui3d() && !Config.ITEM_PIXEL_COLOR_GLINT.get()) {
-            renderFlatOutlineShape(geo, pose, color, thickness, opaque);
-            outlineBuffers.endBatch();
-            return;
-        }
+        // (v0.3.1 终版)扁平物品恒纯色:原"关混色走形状纹理、开混色走 BLOCK_SHEET"
+        // 分叉已随混色废弃而合并 —— 光影/无光影统一走 renderFlatOutlineShape(纯色烘焙)
+        // 或 emissive+烘焙纹理,不再有采样原纹理的染暗路径。
         float offset = thickness * THICKNESS_SCALE * HAND_INFLATE_PER_THICKNESS;
+        // 混色开 = 光影 + 混色强度>0 + 非强制纯色 + 非动画色物品
+        // (3D 与扁平共用判定;色相混合模式下亮度恒定,与纯色观感一致)
+        boolean mixWanted = fallback && mixStrengthQuantized() > 0
+                && !ColorResolver.isSolidOutline(currentOutlinedItem()) && !animated;
         if (fallback && model.isGui3d()) {
-            // 纯白纯色路径(2026-11-08 修复):原实现整模型绑定 1×1 不透明 WHITE 纹理,
-            // 形状完全依赖几何外扩。但零厚度贴片(十字/平面模型,如杜鹃花、树苗)的
-            // 正反面法线相反,按位置聚合后法线和为零 → 外扩量为零 → 描边 quad 与本体
-            // quad 完全同位;本体贴图透明处(杜鹃花下部的稀疏茎干区)会把这张实心
-            // 矩形直接透出来 → "下部方形"。改为逐 sprite 绑定形状纹理(烘白 rgb +
-            // 源贴图 alpha 遮罩,颜色走顶点色),透明处 alpha=0 不再画出实心块,与无光影
-            // 路径(handOutlineRenderType 采样 BLOCK_SHEET 自带物品 alpha)观感一致。
-            // ⚠️ 几何算法不变(仍是顶点法线外扩,铁律 3):实心物品贴图 alpha 恒满 →
-            // 输出与旧的纯白纹理完全一致;仅消除"贴图透明区被实心描边填满"的伪影。
-            boolean pureWhite = opaque || geo.allStone || !Config.ITEM_PIXEL_COLOR_GLINT.get()
-                    || ColorResolver.isSolidOutline(currentOutlinedItem());
-            if (pureWhite && !geo.allStone) {
-                renderWorld3dShapeMasked(geo, pose, packedColor, offset, opaque);
-                outlineBuffers.endBatch();
-                return;
-            }
+            renderHand3dFallback(geo, pose, packedColor, offset, opaque, mixWanted);
+            return;
         }
         RenderType renderType;
         if (fallback) {
             if (model.isGui3d()) {
-                // 盾牌/三叉戟盒模型恒纯白;真实 3D 物品按混色开关选择 BLOCK_SHEET / 纯白。
-                // 凡是纯白路径(pureWhite = true)都是"纯描边色",emissive 全亮下亮色
-                // 描边(粉/金/白)过曝刺眼。混合模式因乘了暗色物品贴图而天然压暗
-                // ("根据物体颜色降低曝光");纯色路径缺这层调制 → 按物体主 sprite
-                // 平均亮度压暗描边色(色相不变,暗色物品描边更暗)。盾牌/三叉戟恒纯色
-                // → 无论混色开关如何都压暗。
-                boolean pureWhite = opaque || geo.allStone || !Config.ITEM_PIXEL_COLOR_GLINT.get()
-                        || ColorResolver.isSolidOutline(currentOutlinedItem());
-                renderType = pureWhite
-                        ? worldEmissiveOutlineRenderType(WHITE_TEXTURE)
-                        : worldEmissiveOutlineRenderType();
-                if (pureWhite) {
-                    packedColor = darkenByLuma(packedColor, geo.luma);
-                }
+                // 不可达:gui3d 已在上方 return(防御分支,保持结构完整)
+                renderType = worldEmissiveOutlineRenderType(WHITE_TEXTURE);
             } else {
-                // 扁平物品:开混色 → BLOCK_SHEET(关混色已在上方分支处理);
-                // 展示框的不透明由形状纹理 alpha 二值化(binaryAlpha)实现,通道不变。
+                // 扁平物品:纯色/色相混合形状纹理(烘焙)经 emissive;展示框不透明由
+                // shapeTexture alpha 二值化(binaryAlpha)实现,通道不变。
                 renderType = worldEmissiveOutlineRenderType();
             }
         } else {
-            renderType = handOutlineRenderType();
+            // 动画色物品(虹灯/资源包 cycle):纯色渲染,不采 BLOCK_SHEET
+            // (2026-12-05:与扁平路径 animated 语义对齐,修"虹灯×物品贴图过度渗透")
+            renderType = animated ? handOutlinePureRenderType() : handOutlineRenderType();
         }
         VertexConsumer consumer = outlineBuffers.getBuffer(renderType);
         if (model.isGui3d()) {
@@ -1166,6 +1480,45 @@ public final class OutlineRenderer {
             // ⚠️ 旧实现 emitQuad + 模型 UV 采样 BLOCK_SHEET,模组扁平模型 UV 常为 [0,1]
             // 全图 → 采样越界 → 平面正方形(2026-08-16 事故,见 renderFlatOutlineShape)。
             renderFlatOutlineShape(geo, pose, color, thickness, opaque);
+        }
+        outlineBuffers.endBatch();
+    }
+
+    /**
+     * 手持/GROUND/FIXED 的 3D 物品在<b>光影 fallback</b> 下的描边(2026-12-13 从
+     * {@link #renderHandOutline} 拆出,满足 MethodLength 门禁)。
+     * <p>
+     * 展示框/石质盒模型恒烘白纯色(alpha 二值化);普通 3D 物品按「混色强度」决定
+     * 色相混合烘焙或烘白。几何恒为顶点法线外扩(铁律 3),本方法只选采样纹理。
+     *
+     * @param geo         模型几何缓存
+     * @param pose        已居中的 PoseStack
+     * @param packedColor 描边色(不透明 ARGB)
+     * @param offset      顶点外扩距离(模型单位)
+     * @param opaque      true = 展示框硬切不透明
+     * @param mixWanted   true = 色相混合烘焙
+     */
+    private void renderHand3dFallback(ModelGeometry geo, PoseStack pose, int packedColor, float offset,
+                                      boolean opaque, boolean mixWanted) {
+        // 石质盒模型(盾牌/三叉戟)与展示框:恒烘白纯色(石质精灵会把色相混成灰)
+        if (opaque || geo.allStone || !mixWanted) {
+            renderWorld3dShapeMasked(geo, pose, packedColor, offset, opaque);
+            outlineBuffers.endBatch();
+            return;
+        }
+        // 混色开:逐 sprite 采样色相混合形状纹理(HSL,亮度恒定),顶点色白
+        for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : geo.bySprite.entrySet()) {
+            int[] quadIndices = geo.spriteQuadIndices.get(entry.getKey());
+            if (quadIndices == null || quadIndices.length == 0) {
+                continue;
+            }
+            ResourceLocation shapeTex = shapeTextureFor(entry.getKey(), packedColor,
+                    false, true, opaque, -1);
+            if (shapeTex == null) {
+                continue;
+            }
+            VertexConsumer consumer = outlineBuffers.getBuffer(worldEmissiveOutlineRenderType(shapeTex));
+            renderVertexNormalExpand(geo, pose, consumer, 0xFFFFFFFF, offset, quadIndices);
         }
         outlineBuffers.endBatch();
     }
@@ -1194,7 +1547,13 @@ public final class OutlineRenderer {
      */
     private void renderWorld3dShapeMasked(ModelGeometry geo, PoseStack pose, int packedColor,
                                           float offset, boolean opaque) {
-        int tintColor = darkenByLuma(packedColor, geo.luma);
+        // 曝光压暗仅对"实心纯色"有意义;星空效果下顶点色是调色板流动色,
+        // 压暗会让星空整体发灰 → 效果激活时跳过(与 CPU 烘焙路径 reduce=false 对齐)
+        // 动画色(虹灯 / 资源包 cycle 定义)与星空:顶点色即最终颜色,
+        // 压暗会让色环整体发灰(虹灯观感变暗浊,2026-12-13 回归修复)。
+        boolean animated = isAnimatedColor(currentOutlinedItem());
+        boolean vivid = animated || OutlineEffectConverter.starfieldActive(currentOutlinedItem());
+        int tintColor = vivid ? packedColor : darkenByLuma(packedColor, geo.luma);
         int grouped = 0;
         for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : geo.bySprite.entrySet()) {
             int[] quadIndices = geo.spriteQuadIndices.get(entry.getKey());
@@ -1203,7 +1562,15 @@ public final class OutlineRenderer {
             }
             grouped += quadIndices.length;
             // 烘白:ShapeKey 与描边色无关 → 全部物品共享同一张形状纹理(缓存稳定,不随颜色膨胀)
-            ResourceLocation shapeTex = shapeTextureFor(entry.getKey(), 0xFFFFFFFF, false, false, opaque);
+            // 动画色物品(fallbackCycle/逐物品 cycle/虹灯):星空亮度图帧(光影
+            // fallback 下星星由纹理承担,色调由顶点色流动染色,2026-12-06);
+            // 普通物品:纯白烘焙(颜色走顶点色)。
+            int starFrame = OutlineEffectConverter.starfieldFrameFor(currentOutlinedItem());
+            ResourceLocation shapeTex = shapeTextureFor(entry.getKey(), 0xFFFFFFFF,
+                    false, false, opaque, starFrame);
+            if (shapeTex == null) {
+                continue;
+            }
             VertexConsumer consumer = outlineBuffers.getBuffer(worldEmissiveOutlineRenderType(shapeTex));
             renderVertexNormalExpand(geo, pose, consumer, tintColor, offset, quadIndices);
         }
@@ -1453,7 +1820,7 @@ public final class OutlineRenderer {
      * 会破坏颜色。改动前先确认调用链的归一化未被破坏(AGENTS.md #2)。
      */
     private static int darkenByLuma(int argb, float luma) {
-        if (!Config.OUTLINE_EXPOSURE_REDUCE.get()) {
+        if (!OutlinePackMeta.exposureReduce()) {
             return argb;
         }
         float scale = exposureScale(luma);
@@ -1510,75 +1877,99 @@ public final class OutlineRenderer {
      * <ul>
      *   <li>不开光影(自定义 shader):mix 恒 false —— 形状纹理烘<b>纯描边色</b>,
      *       无视混色开关(GUI 与世界一致,色相统一);</li>
-     *   <li>开光影(兼容模式):GUI 外混色依据 {@link Config#ITEM_PIXEL_COLOR_GLINT}
-     *       (开启时烘焙 <b>描边色 × 贴图像素色</b>,贴合物品本体颜色调制;关闭时纯色),
+     *   <li>开光影(兼容模式):GUI 外混色依据「混色强度」配置(Config#MIX_STRENGTH,
+     *       >0 时烘焙 <b>描边色 × 贴图像素色相</b>,贴合物品本体颜色调制;0 时纯色),
      *       GUI 内仍恒纯色(2026-09-06 约定保留)。</li>
      * </ul>
      *
      * @param geo      已收集的模型几何(bySprite / 法线 / quad 索引缓存)
      * @param pose     已居中(translate(-0.5))且已应用 GUI/display 变换的 PoseStack
      * @param color    ARGB 描边色
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      */
     private void renderFlatOutlineShape(ModelGeometry geo, PoseStack pose, int color, float thickness) {
         renderFlatOutlineShape(geo, pose, color, thickness, false);
     }
 
     /**
-     * 扁平物品描边(可指定不透明模式,2026-11-01)。
+     * 描边最小位移(texel):亚 texel 平移会让描边落在 texel 边界,采样到半透明边缘
+     * 像素 → 描边破碎、发白(2026-12-13 实机"错误轮廓"根因)。
+     */
+    private static final float MIN_OUTLINE_TEXELS = 1.0f;
+
+    /** 基准贴图边长(原版物品贴图 16px,{@link #THICKNESS_SCALE} 的分母口径)。 */
+    private static final float BASE_TEXELS = 16.0f;
+
+    /**
+     * 扁平描边的对角平移量(模型单位):{@code max(thickness × 0.5 / 16, 1 texel)}。
+     * <p>
+     * 下限按<b>该 sprite 自己的分辨率</b>换算(16px → 1/16,32px → 1/32),保证任何分辨率
+     * 下描边都至少覆盖 1 个 texel;上限仍由 thickness 线性控制(相对物品宽度语义)。
      *
-     * @param opaque true = 展示框不透明模式:形状纹理 alpha 二值化(a>0 顶满),
-     *               emissive 半透明通道下轮廓内完全不透明;false = 半透明发光(手持/掉落物)
+     * @param thickness 描边厚度(相对物品宽度,见 {@code Config#THICKNESS})
+     * @param contents  精灵贴图数据(换算 texel 尺寸)
+     * @return 平移量(模型单位)
+     */
+    private static float flatOutlineOffset(float thickness, SpriteContents contents) {
+        float texel = MIN_OUTLINE_TEXELS / Math.max(1f, Math.max(contents.width(), contents.height()));
+        return Math.max(thickness * THICKNESS_SCALE / BASE_TEXELS, texel);
+    }
+
+    /**
+     * 扁平物品描边(2026-12-13 定稿:「纹理投影只影响颜色,不影响外形」)。
+     * <p>
+     * <b>外形</b>:与 v0.3.0 基线一致 —— 4 个对角方向<b>平移整张 quad</b> 叠加,形状完全
+     * 由本体贴图 alpha 决定;不放大几何、不做 texel 膨胀、不做 padding 重映射 →
+     * 纹理投影<b>无法</b>改变轮廓外形。
+     * <p>
+     * <b>颜色</b>:混色开启时由 {@link #shapeTextureFor} 的 mix 烘焙产出 —— alpha 取本体
+     * 贴图(外形不变),RGB 取<b>最近轮廓像素</b>与描边色的色相混合(与 alpha 共用同一次
+     * BFS,逐 texel → 方块状;强度由内到外衰减) → 投影从轮廓开始,而不是从物品中心。
+     * <p>
+     * 两件事彻底解耦:alpha 走原贴图 = 外形;rgb 走边缘色场 = 投影。
+     *
+     * @param opaque true = 展示框不透明模式(alpha 二值化)
      */
     private void renderFlatOutlineShape(ModelGeometry geo, PoseStack pose, int color, float thickness, boolean opaque) {
-        float t = thickness * THICKNESS_SCALE / 16.0f;
-        Map<TextureAtlasSprite, List<BakedQuad>> bySprite = geo.bySprite;
-        Map<TextureAtlasSprite, int[]> spriteQuadIndices = geo.spriteQuadIndices;
-        List<Vec3i> geoNormals = geo.expandNormals;
-        Vector3f tmp = new Vector3f();
-        // 资源包动画定义物品(2026-10-31)与 RPG 虹灯(2026-11-08):白色形状烘焙 +
-        // 顶点色逐帧染色 —— 形状纹理缓存键含烘焙色,动画色逐帧连续变化会按帧爆纹理
-        // (虹灯色含时间分量,每帧不同),故改烘 rgb=白(缓存键恒定,走现有 ShapeKey),
-        // 颜色经顶点色传入(shader: vertexColor×白texel=顶点色,与烘焙色数学等价);
-        // 形状遮罩(alpha)不变,铁律 3 语义不受影响。虹灯开启时 ColorResolver.resolve
-        // 对全部描边物品恒返回虹灯色(优先级仅次禁用),故按配置全局判定。
-        boolean animated = OutlineResources.isAnimated(currentOutlinedItem())
-                || Config.ENABLE_RPG_RAINBOW.get();
-        // 形状纹理烘焙颜色模式(GUI 内恒纯色,与方块一致;GUI 外按混色配置烘焙
-        // "描边色×贴图像素色",贴合物品本体颜色调制)。GUI 由 GuiGraphicsMixin 的
-        // IN_GUI_RENDER 标记保证。
-        // 不开光影强制纯色(2026-10-02 用户决策,覆盖全部算法):mix 含
-        // needVanillaShaderFallback 门禁 —— 自定义 shader 路径恒烘纯描边色,
-        // 无视混色开关;开光影时 GUI 外混色依据配置(GUI 内恒纯色,2026-09-06 约定)。
-        // 两种模式各自烘焙(ShapeKey 已含 mix 维度),切换光影自动换纹理。
-        // 动画定义物品视为纯色(混色烘焙同样按帧爆纹理,且动画色再乘物体色无意义)。
-        boolean mix = needVanillaShaderFallback() && !isInGuiRender() && Config.ITEM_PIXEL_COLOR_GLINT.get()
+        boolean fallback = needVanillaShaderFallback();
+        // 动画色物品(虹灯/资源包 cycle):烘白 + 顶点色逐帧染色(颜色入缓存键会爆纹理)
+        boolean animated = isAnimatedColorWithPreview(currentOutlinedItem());
+        // 色相混合仅在光影 fallback 且混色强度>0 时生效(不开光影恒纯色);强制纯色/动画色不参与
+        boolean mix = fallback && !isInGuiRender() && mixStrengthQuantized() > 0
                 && !ColorResolver.isSolidOutline(currentOutlinedItem()) && !animated;
-        // 形状纹理烘焙了描边色(静态路径顶点色为白,见 emitQuadShape;动画路径烘焙白色、
-        // 顶点色为当前动画色),自定义 shader 必须混入 texel.rgb 才能得到描边色,
-        // 否则输出白色(2026-08-31 事故)。
-        // 光影 fallback 用内置 emissive(texel×vertex) 自动取到烘焙色/顶点色,此设置仅对
-        // 自定义 shader 生效,统一在此设置。
+        // 形状纹理烘了描边色(纯色)或边缘色场(混色) → 自定义 shader 必须混入 texel.rgb
         setOutlineBlend(1.0f);
-        // 顶点色:静态路径恒白(色已烘焙进纹理);动画路径传当前帧描边色
-        // (参数 color 已由 ColorResolver.resolve 逐帧求值)。
         int vertexColor = animated ? color : 0xFFFFFFFF;
-        for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : bySprite.entrySet()) {
+        int starFrame = animated ? -1 : OutlineEffectConverter.starfieldFrameFor(currentOutlinedItem());
+        Vector3f tmp = new Vector3f();
+        for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : geo.bySprite.entrySet()) {
             TextureAtlasSprite sprite = entry.getKey();
-            ResourceLocation tex = shapeTextureFor(sprite, animated ? 0xFFFFFFFF : color, false, mix, opaque);
-            RenderType rt = needVanillaShaderFallback()
-                    ? worldEmissiveOutlineRenderType(tex)
-                    : guiOutlineRenderType(tex);
-            VertexConsumer consumer = outlineBuffers.getBuffer(rt);
             List<BakedQuad> spriteQuads = entry.getValue();
-            int[] quadIndices = spriteQuadIndices.get(sprite);
+            int[] quadIndices = geo.spriteQuadIndices.get(sprite);
+            if (quadIndices == null || quadIndices.length == 0) {
+                continue;
+            }
+            // 位移下限 1 texel(按该 sprite 分辨率换算):亚 texel 平移会把描边落在 texel
+            // 边界上,采样到半透明边缘像素 → 破碎、发白的"错误轮廓"(2026-12-13 实机:
+            // GUI/手持 thickness=1 时仅 0.5 texel,剑与长矛同时异常,展示框因缩放更大才侥幸正常)
+            float t = flatOutlineOffset(thickness, sprite.contents());
+            // 唯一形状来源:混色/纯色/动画共用同一套烘焙(alpha 逐位一致 → 外形严格一致)。
+            // 混色只改 RGB(色相取最近轮廓像素),动画走烘白 + 顶点色。
+            ResourceLocation tex = shapeTextureFor(sprite, animated ? 0xFFFFFFFF : color,
+                    false, mix, opaque, starFrame);
+            if (tex == null) {
+                // 读图失败:宁可该 sprite 无描边,也不画实心白矩形(铁律 6.9)
+                continue;
+            }
+            RenderType rt = fallback ? worldEmissiveOutlineRenderType(tex) : guiOutlineRenderType(tex);
+            VertexConsumer consumer = outlineBuffers.getBuffer(rt);
             for (float[] off : DIAG_OFFSETS) {
                 pose.pushPose();
                 try {
                     pose.translate(off[0] * t, off[1] * t, 0.0f);
                     Matrix4f m = pose.last().pose();
                     for (int i = 0; i < spriteQuads.size(); i++) {
-                        emitQuadShape(sprite, spriteQuads.get(i), geoNormals.get(quadIndices[i]),
+                        emitQuadShape(sprite, spriteQuads.get(i), geo.expandNormals.get(quadIndices[i]),
                                 m, consumer, tmp, vertexColor);
                     }
                 } finally {
@@ -1598,7 +1989,7 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_gui_shape",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.outlineShader))
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
                             .setTextureState(new RenderStateShard.TextureStateShard(tex, false, false))
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -1633,63 +2024,401 @@ public final class OutlineRenderer {
      *               缓存键与注册名含帧号;非序列/独立纹理路径传 0
      * @return 已注册的纹理 location
      */
-    private ResourceLocation shapeTexture(ResourceLocation source, NativeImage src, int color, boolean reduce, boolean mix, int frame, boolean binaryAlpha) {
-        int rgb = color & 0xFFFFFF;
-        ShapeKey key = new ShapeKey(source, rgb, reduce, mix, frame, binaryAlpha);
-        ResourceLocation loc = this.shapeTextures.get(key);
-        if (loc == null) {
-            int w = src.getWidth(), h = src.getHeight();
-            NativeImage img = new NativeImage(w, h, false);
-            // 关闭混色时描边为纯色,emissive 全亮下亮色(粉/金/白)会过曝刺眼。
-            // 按源贴图的平均感知亮度压暗 RGB(色相不变):暗色物品(铁剑等)的描边
-            // 显著变暗、亮色物品基本不变 —— 模拟"混合算法根据物体颜色降低曝光"。
-            // 同一贴图不同描边色会各生成一张形状纹理,亮度按 source 缓存避免重复遍历。
-            float scale = reduce ? exposureScale(lumaOf(source, src)) : 1.0f;
-            int baseR = (rgb >> 16) & 0xFF, baseG = (rgb >> 8) & 0xFF, baseB = rgb & 0xFF;
-            int r = (int) (baseR * scale), g = (int) (baseG * scale), b = (int) (baseB * scale);
-            try {
-                for (int y = 0; y < h; y++) {
-                    for (int x = 0; x < w; x++) {
-                        // ⚠️ NativeImage RGBA 内存小端:getPixelRGBA 返回 ABGR 打包,
-                        // alpha 在最高字节,R/G/B 依次在低 3 字节;setPixelRGBA 写入
-                        // (alpha<<24)|(b<<16)|(g<<8)|r。通道顺序写错会弄乱形状/颜色。
-                        int abgr = src.getPixelRGBA(x, y);
-                        int a = (abgr >>> 24) & 0xFF;
-                        // alpha 二值化(2026-11-01,展示框不透明 v2):光影 fallback 的内置
-                        // emissive shader 不认 OutlineCutout,边缘渐变像素在 translucent
-                        // 混合下半透明;原版 cutout shader 变体实测在 Iris 下完全不可见。
-                        // a>0 全部顶满 255 → 轮廓内完全不透明、轮廓外 a=0 全透明,
-                        // 视觉等效硬切(与自定义 fsh 的 a>0.05 切法一致)。
-                        if (binaryAlpha && a > 0) {
-                            a = 0xFF;
-                        }
-                        if (mix) {
-                            // GUI 外混物体贴图色:描边 = 描边色 × 物品本体像素色。
-                            // 既保留物品形状,描边色又随物品明暗,视觉上贴合本体。
-                            int pr = abgr & 0xFF, pg = (abgr >> 8) & 0xFF, pb = (abgr >> 16) & 0xFF;
-                            int mr = (baseR * pr) / 255, mg = (baseG * pg) / 255, mb = (baseB * pb) / 255;
-                            img.setPixelRGBA(x, y, (a << 24) | (mb << 16) | (mg << 8) | mr);
-                        } else {
-                            img.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
-                        }
-                    }
+    /**
+     * 计算距离场(mix 烘焙用):每像素到最近"物品不透明像素"(alpha>0)的 BFS 距离
+     * (4 邻接,单位=像素)。
+     * <p>
+     * 输出数组尺寸 w×h,索引 {@code y*w+x};**物品自身像素**(alpha>0)距离 0,
+     * 描边是向外扩的,但形状纹理只覆盖"描边着色器画出的外扩区域"——纹理空间里,
+     * 离物品越远的透明像素 = 描边越靠外的部分(因为 8/4 方向平移是整体平移,
+     * 描边像素的纹理坐标不变,平移的是整张 quad)。因此距离场直接在**源贴图空间**
+     * 计算即可:描边像素与本体像素共享 UV,离本体不透明区越远的 UV 采样点 = 描边
+     * 越外侧的可见部分 → 距离场即"由内到外"的度量。
+     *
+     * @param src 源贴图(已有 alpha)
+     * @param w,h 贴图尺寸
+     * @return 距离数组(像素单位);全透明贴图返回全 MAX(全纯色,防御)
+     */
+    private static float[] computeDistanceField(NativeImage src, int w, int h) {
+        return computeEdgeField(src, w, h, null)[0];
+    }
+
+    /**
+     * 距离场 + 最近轮廓像素索引(2026-12-13)。
+     * <p>
+     * 一次 BFS 同时产出两样东西,保证<b>色相投影</b>与<b>alpha 渐隐</b>共用同一份距离与源像素
+     * —— 外形与颜色彻底解耦,不会因为两份独立 BFS 实现而产生形状差异(实机:钻石长矛
+     * 手持与世界环境描边不一致的根因)。
+     *
+     * @param src     源贴图
+     * @param w       宽
+     * @param h       高
+     * @param nearest 输出参数:最近轮廓像素索引数组(长度 w*h;null = 不需要)
+     * @return [0] = 距离场(float[w*h]);[1] 未使用
+     */
+    private static float[][] computeEdgeField(NativeImage src, int w, int h, int[] nearest) {
+        float[] dist = new float[w * h];
+        int[] srcIndex = new int[w * h];
+        java.util.ArrayDeque<Integer> queue = new java.util.ArrayDeque<>();
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int idx = y * w + x;
+                int a = (src.getPixelRGBA(x, y) >>> 24) & 0xFF;
+                if (a > 0) {
+                    dist[idx] = 0f;
+                    srcIndex[idx] = idx;
+                    queue.add(idx);
+                } else {
+                    dist[idx] = Float.MAX_VALUE;
+                    srcIndex[idx] = -1;
                 }
-            } catch (Exception e) {
-                // 源贴图格式不支持像素读取(如 RGB 无 alpha)→ 无形状信息,回退纯色矩形。
-                // 2026-11-08:补节流诊断 —— 此回退此前完全静默,"方形轮廓"报障无从定位。
-                logShapeFallback(source, "shape-bake-exception:" + e.getClass().getSimpleName());
-                return WHITE_TEXTURE;
             }
-            loc = ResourceLocation.fromNamespaceAndPath("enchanted_outlines",
-                    "shape/" + source.getNamespace() + "/"
-                            + source.getPath().replace('/', '_') + "_"
-                            + Integer.toHexString(rgb) + (mix ? "_mix" : "") + "_f" + frame
-                            + (binaryAlpha ? "_bin" : ""));
-            Minecraft.getInstance().getTextureManager().register(loc, new DynamicTexture(img));
-            this.shapeTextures.put(key, loc);
-            enforceShapeTextureLimit();
         }
+        spreadEdgeField(w, h, dist, srcIndex, queue);
+        if (nearest != null) {
+            System.arraycopy(srcIndex, 0, nearest, 0, srcIndex.length);
+        }
+        return new float[][] {dist};
+    }
+
+    /**
+     * 距离场 BFS 扩散(4 邻接,曼哈顿语义;同时传播最近轮廓像素索引)。
+     *
+     * @param w       宽
+     * @param h       高
+     * @param dist    距离数组(就地更新)
+     * @param nearest 最近轮廓像素索引(就地更新)
+     * @param queue   BFS 队列(已播种)
+     */
+    private static void spreadEdgeField(int w, int h, float[] dist, int[] nearest,
+                                        java.util.ArrayDeque<Integer> queue) {
+        while (!queue.isEmpty()) {
+            int idx = queue.poll();
+            int cx = idx % w;
+            int cy = idx / w;
+            float base = dist[idx];
+            if (cx > 0) {
+                edgeStep(dist, nearest, queue, cy * w + cx - 1, base + 1f, nearest[idx]);
+            }
+            if (cx < w - 1) {
+                edgeStep(dist, nearest, queue, cy * w + cx + 1, base + 1f, nearest[idx]);
+            }
+            if (cy > 0) {
+                edgeStep(dist, nearest, queue, (cy - 1) * w + cx, base + 1f, nearest[idx]);
+            }
+            if (cy < h - 1) {
+                edgeStep(dist, nearest, queue, (cy + 1) * w + cx, base + 1f, nearest[idx]);
+            }
+        }
+    }
+
+    /**
+     * 单步距离场松弛:更短则更新距离并继承"最近轮廓像素"。
+     *
+     * @param dist      距离数组
+     * @param nearest   最近轮廓像素索引
+     * @param queue     BFS 队列
+     * @param to        目标索引
+     * @param candidate 候选距离
+     * @param srcIdx    来源的最近轮廓像素索引
+     */
+    private static void edgeStep(float[] dist, int[] nearest, java.util.ArrayDeque<Integer> queue,
+                                 int to, float candidate, int srcIdx) {
+        if (dist[to] <= candidate) {
+            return;
+        }
+        dist[to] = candidate;
+        nearest[to] = srcIdx;
+        queue.add(to);
+    }
+
+    private ResourceLocation shapeTexture(ResourceLocation source, NativeImage src, int color, boolean reduce, boolean mix, int frame, boolean binaryAlpha, int starfieldFrame) {
+        int rgb = color & 0xFFFFFF;
+        // 烘白路径(顶点色乘色,如虹灯/cycle/星空亮度图)绝不压暗:白 × 压暗系数 = 灰,
+        // 顶点色再乘一次 → 颜色被二次衰减(2026-12-13 回归修复)。
+        // 注意:本归一化必须与 shapeTextureForLocation 的外层键同一口径,否则外层缓存永命中不了。
+        reduce = reduce && rgb != 0xFFFFFF;
+        // 量化读取(2026-12-06 滑条化):mixQ=0 时等价纯色路径(与 mix=false 同缓存语义);
+        // 硬切路径(binaryAlpha)的 alpha 先于渐隐短路,不透明度不入键(opacityQ=0 哨兵)。
+        int mixQ = mix ? mixStrengthQuantized() : 0;
+        int opacityQ = binaryAlpha ? 0 : opacityQuantized();
+        ShapeKey key = new ShapeKey(source, rgb, reduce, mixQ, frame, binaryAlpha, opacityQ, starfieldFrame, 0);
+        ResourceLocation loc = this.shapeTextures.get(key);
+        if (loc != null) {
+            return loc;
+        }
+        int w = src.getWidth();
+        int h = src.getHeight();
+        // 距离场:每像素到最近"物品不透明像素"的曼哈顿距离(BFS 一次 O(w×h)),供
+        // 色相混合衰减与外缘渐隐共用;硬切路径(展示框)两者都不需要,跳过。
+        float mixRange = Math.max(1.5f, Math.max(w, h) / 8f);
+        // 混色:同时需要"最近轮廓像素"(色相取自轮廓,而不是物品内部);纯色只需距离
+        int[] nearestEdge = mix ? new int[w * h] : null;
+        float[] distanceField = mix || !binaryAlpha ? computeEdgeField(src, w, h, nearestEdge)[0] : null;
+        // 关闭混色时描边为纯色,emissive 全亮下亮色会过曝刺眼 → 按源贴图平均感知亮度
+        // 压暗(色相不变);亮度按 source 缓存,同一贴图不同描边色不重复遍历。
+        float scale = reduce ? exposureScale(lumaOf(source, src)) : 1.0f;
+        ShapeTexSpec spec = new ShapeTexSpec(rgb, scale, mixQ / 10f, opacityQ / 10f, mixRange,
+                binaryAlpha, starfieldFrame, distanceField, nearestEdge);
+        NativeImage img;
+        try {
+            img = bakeShapeTexture(src, spec);
+        } catch (Exception e) {
+            // 源贴图格式不支持像素读取(如 RGB 无 alpha)→ 无形状信息,回退纯色矩形。
+            // 2026-11-08:补节流诊断 —— 此回退此前完全静默,"方形轮廓"报障无从定位。
+            logShapeFallback(source, "shape-bake-exception:" + e.getClass().getSimpleName());
+            return null;
+        }
+        loc = ResourceLocation.fromNamespaceAndPath("enchanted_outlines",
+                "shape/" + source.getNamespace() + "/"
+                        + source.getPath().replace('/', '_') + "_"
+                        + Integer.toHexString(rgb) + (mixQ > 0 ? "_s" + mixQ : "") + "_f" + frame
+                        + (binaryAlpha ? "_bin" : "") + "_o" + opacityQ);
+        Minecraft.getInstance().getTextureManager().register(loc, new DynamicTexture(img));
+        this.shapeTextures.put(key, loc);
+        enforceShapeTextureLimit();
         return loc;
+    }
+
+    /**
+     * 形状纹理烘焙规格(2026-12-13 从 {@link #shapeTexture} 拆出,满足 MethodLength 门禁)。
+     *
+     * @param rgb            描边色 RGB(烘白路径为 0xFFFFFF)
+     * @param colorScale     纯色描边的曝光系数(1 = 不压暗)
+     * @param mixScale       色相混合强度(0 = 纯色)
+     * @param opacityInner   「描边不透明度」内缘系数(0..1)
+     * @param mixRange       距离场影响半径(像素;混合衰减与渐隐共用)
+     * @param binaryAlpha    true = alpha 二值化(展示框硬切)
+     * @param starfieldFrame 星空亮度图帧号(-1 = 非星空)
+     * @param distanceField  距离场(null = 硬切路径不需要)
+     * @param nearestEdge    最近轮廓像素索引(null = 不做色相投影)
+     */
+    private record ShapeTexSpec(int rgb, float colorScale, float mixScale, float opacityInner,
+                                float mixRange, boolean binaryAlpha, int starfieldFrame,
+                                float[] distanceField, int[] nearestEdge) {
+    }
+
+    /**
+     * 形状纹理逐像素烘焙(星空亮度图 / 色相混合 + 渐隐 / 纯描边色三条规则)。
+     *
+     * @param src  源贴图像素
+     * @param spec 烘焙规格
+     * @return 新图(与源同尺寸)
+     */
+    private static NativeImage bakeShapeTexture(NativeImage src, ShapeTexSpec spec) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        NativeImage img = new NativeImage(w, h, false);
+        float opacityOuter = spec.opacityInner() * 0.4f;
+        float[] distanceField = spec.distanceField();
+        int rgb = spec.rgb();
+        int baseR = (rgb >> 16) & 0xFF;
+        int baseG = (rgb >> 8) & 0xFF;
+        int baseB = rgb & 0xFF;
+        int r = (int) (baseR * spec.colorScale());
+        int g = (int) (baseG * spec.colorScale());
+        int b = (int) (baseB * spec.colorScale());
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                // ⚠️ NativeImage RGBA 内存小端:getPixelRGBA 返回 ABGR 打包,
+                // alpha 在最高字节,R/G/B 依次在低 3 字节;setPixelRGBA 写入
+                // (alpha<<24)|(b<<16)|(g<<8)|r。通道顺序写错会弄乱形状/颜色。
+                int abgr = src.getPixelRGBA(x, y);
+                int a = (abgr >>> 24) & 0xFF;
+                float dist = distanceField != null ? distanceField[y * w + x] : 0f;
+                // alpha 二值化(2026-11-01,展示框不透明 v2):光影 fallback 的内置 emissive
+                // 不认 OutlineCutout,边缘渐变像素在 translucent 混合下半透明;cutout 变体
+                // 在 Iris 下不可见 → a>0 顶满,视觉等效硬切(与 fsh 的 a>0.05 切法一致)。
+                if (spec.binaryAlpha()) {
+                    a = a >= BINARY_ALPHA_MIN ? 0xFF : 0;
+                } else if (a > 0 && distanceField != null) {
+                    // 整体半透明 + 外缘渐隐(2026-12-05 用户决策):内缘 = 滑条%,
+                    // 外缘 = 滑条%×0.4(默认 50 → 0.5/0.2,与旧常量逐值等价)。
+                    float fade = Math.min(1f, dist / spec.mixRange());
+                    float k = spec.opacityInner() + (opacityOuter - spec.opacityInner()) * fade;
+                    a = Math.round(a * k);
+                }
+                if (spec.starfieldFrame() >= 0) {
+                    OutlineEffect effect = OutlinePackMeta.effect();
+                    float density = effect != null ? effect.starDensity() : OutlineEffect.DEFAULT_DENSITY;
+                    float size = effect != null ? effect.starSize() : OutlineEffect.DEFAULT_STAR_SIZE;
+                    float lum = Starfield.brightness((x + 0.5f) / w, (y + 0.5f) / h,
+                            spec.starfieldFrame(), density, size);
+                    int lum8 = Math.round(lum * 255f);
+                    img.setPixelRGBA(x, y, (a << 24) | (lum8 << 16) | (lum8 << 8) | lum8);
+                } else if (spec.mixScale() > 0f) {
+                    int rgbOut = mixEdgeHue(src, spec, abgr, dist, y * w + x, baseR, baseG, baseB);
+                    // ⚠️ setPixelRGBA 收 ABGR 打包:(a<<24)|(b<<16)|(g<<8)|r。
+                    // rgbOut 是 0xRRGGBB,故 B 取低字节放 16 位、R 取高字节放 0 位 —— 写反
+                    // 会让红蓝互换(钻石长矛青色描边会变橙)。
+                    img.setPixelRGBA(x, y, (a << 24) | ((rgbOut & 0xFF) << 16)
+                            | (((rgbOut >> 8) & 0xFF) << 8) | ((rgbOut >> 16) & 0xFF));
+                } else {
+                    img.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
+                }
+            }
+        }
+        return img;
+    }
+
+
+    /**
+     * 硬切不透明(展示框 FIXED)的最低 alpha 门槛(2026-12-13)。
+     * <p>
+     * 为什么不是 {@code a > 0}:物品贴图常带 <b>alpha=1~8 的抗锯齿残留像素</b>,硬切把这些
+     * 肉眼不可见的噪声顶成实心 255 → 描边外侧出现<b>多余的白色小块</b>(实机反馈:
+     * 钻石长矛 / 金剑 / 三叉戟)。取 32 只剔除噪声,合法半透明边缘(≥12.5%)仍保留。
+     * <p>
+     * ⚠️ 不要取 128 这类高阈值:那会把合法半透明边缘一起裁掉,让展示框描边比手持细。
+     */
+    private static final int BINARY_ALPHA_MIN = 32;
+
+    /**
+     * 单像素色相投影(混色烘焙用):色相取<b>最近轮廓像素</b>,亮度/饱和度取描边色,
+     * 强度按距离由内到外衰减到 0。
+     * <p>
+     * 与 alpha 渐隐共用同一次 BFS 的距离与最近源索引 → 外形与颜色严格解耦
+     * (2026-12-13 实机:两份独立实现导致钻石长矛手持与世界环境描边不一致)。
+     *
+     * @param src    源贴图
+     * @param spec   烘焙规格(含 nearestEdge / mixRange)
+     * @param abgr   当前像素(自身已在轮廓上时作为色相源)
+     * @param dist   该像素到最近轮廓的距离
+     * @param idx    该像素索引
+     * @param baseR  描边色 R
+     * @param baseG  描边色 G
+     * @param baseB  描边色 B
+     * @return 0xRRGGBB
+     */
+    private static int mixEdgeHue(NativeImage src, ShapeTexSpec spec, int abgr, float dist, int idx,
+                                  int baseR, int baseG, int baseB) {
+        int w = src.getWidth();
+        float strength = spec.mixScale() * (1f - Math.min(1f, dist / spec.mixRange()));
+        int huePix = abgr;
+        if (spec.nearestEdge() != null) {
+            int ni = spec.nearestEdge()[idx];
+            if (ni >= 0) {
+                huePix = src.getPixelRGBA(ni % w, ni / w);
+            }
+        }
+        int[] mixed = mixHue(baseR, baseG, baseB, huePix & 0xFF, (huePix >> 8) & 0xFF,
+                (huePix >> 16) & 0xFF, strength);
+        return (mixed[0] << 16) | (mixed[1] << 8) | mixed[2];
+    }
+
+    /** 色相混合强度上限(2026-12-05 用户决策:"不需要内部100%",内缘封顶 70%)。 */
+    private static final float HUE_MIX_STRENGTH_MAX = 0.70f;
+
+    /**
+     * 「混色强度」配置的量化读取(0..10,10% 一档):供 ShapeKey 与烘焙共用。
+     * 0 = 纯描边色(等价旧混色开关的 false,替代已废弃的包元数据字段)。
+     */
+    private static int mixStrengthQuantized() {
+        float pct = Config.MIX_STRENGTH.get().floatValue();
+        return Math.round(Math.max(0f, Math.min(100f, pct)) / 10f);
+    }
+
+    /**
+     * 「描边不透明度」配置的量化读取(1..10,10% 一档):数值 = 内缘不透明度,
+     * 外缘 = 值 × 0.4(默认 50 → 内缘 0.5/外缘 0.2,与 v0.3.1 渐隐常量逐值等价)。
+     * 硬切路径(binaryAlpha)不消费本值(alpha 在烘培中先于渐隐短路)。
+     */
+    private static int opacityQuantized() {
+        float pct = Config.OUTLINE_OPACITY.get().floatValue();
+        return Math.round(Math.max(10f, Math.min(100f, pct)) / 10f);
+    }
+
+    /**
+     * 色相混合(烘焙用,纯函数):描边色的 HSL 明度/饱和度 + 物品像素的色相,
+     * 强度由 distance-field 衰减系数({@code strength} 0..1)控制。
+     * <p>
+     * 混色算法:描边色与物品像素色都转 HSL,色相在 HSL 色环上按 strength 插值
+     * (走最短弧),S/L 恒取描边色 → 亮度/透明度与纯色路径完全一致。
+     * <p>
+     * 灰色像素保护:物品像素饱和度过低(&lt;0.15)时色相无意义 → 返回纯描边色。
+     *
+     * @param br,bg,bb 描边色 RGB(0..255)
+     * @param pr,pg,pb 物品像素 RGB(0..255)
+     * @param strength 色相混合强度 0..1(0=纯描边色,1=完全物品色相;
+     *                 调用方按距离场衰减传入,内部再封顶 {@link #HUE_MIX_STRENGTH_MAX})
+     * @return 混合后 {R,G,B}(0..255)
+     */
+    private static int[] mixHue(int br, int bg, int bb, int pr, int pg, int pb, float strength) {
+        float[] outlineHsl = rgbToHsl(br, bg, bb);
+        float[] pixelHsl = rgbToHsl(pr, pg, pb);
+        // 灰色像素(低饱和)不掺入:保持描边色相,避免无意义色相噪声
+        if (pixelHsl[1] < 0.15f || strength <= 0f) {
+            return new int[] {br, bg, bb};
+        }
+        float k = Math.min(strength, HUE_MIX_STRENGTH_MAX);
+        // 色相沿 HSL 色环最短弧插值
+        float dh = pixelHsl[0] - outlineHsl[0];
+        if (dh > 0.5f) {
+            dh -= 1f;
+        } else if (dh < -0.5f) {
+            dh += 1f;
+        }
+        float h = (outlineHsl[0] + dh * k + 1f) % 1f;
+        return hslToRgb(h, outlineHsl[1], outlineHsl[2]);
+    }
+
+    /** RGB(0..255) → HSL(H:0..1, S:0..1, L:0..1)。 */
+    private static float[] rgbToHsl(int r, int g, int b) {
+        float rf = r / 255f, gf = g / 255f, bf = b / 255f;
+        float max = Math.max(rf, Math.max(gf, bf));
+        float min = Math.min(rf, Math.min(gf, bf));
+        float l = (max + min) / 2f;
+        if (max == min) {
+            return new float[] {0f, 0f, l};
+        }
+        float d = max - min;
+        float s = l > 0.5f ? d / (2f - max - min) : d / (max + min);
+        float h;
+        if (max == rf) {
+            h = (gf - bf) / d + (gf < bf ? 6f : 0f);
+        } else if (max == gf) {
+            h = (bf - rf) / d + 2f;
+        } else {
+            h = (rf - gf) / d + 4f;
+        }
+        h /= 6f;
+        return new float[] {h, s, l};
+    }
+
+    /** HSL(H:0..1, S:0..1, L:0..1) → RGB(0..255)。 */
+    private static int[] hslToRgb(float h, float s, float l) {
+        if (s == 0f) {
+            int v = Math.round(l * 255f);
+            return new int[] {v, v, v};
+        }
+        float q = l < 0.5f ? l * (1f + s) : l + s - l * s;
+        float p = 2f * l - q;
+        return new int[] {
+                Math.round(hueToRgb(p, q, h + 1f / 3f) * 255f),
+                Math.round(hueToRgb(p, q, h) * 255f),
+                Math.round(hueToRgb(p, q, h - 1f / 3f) * 255f)
+        };
+    }
+
+    /** HSL→RGB 单通道辅助。 */
+    private static float hueToRgb(float p, float q, float t) {
+        float tt = t;
+        if (tt < 0f) {
+            tt += 1f;
+        }
+        if (tt > 1f) {
+            tt -= 1f;
+        }
+        if (tt < 1f / 6f) {
+            return p + (q - p) * 6f * tt;
+        }
+        if (tt < 1f / 2f) {
+            return q;
+        }
+        if (tt < 2f / 3f) {
+            return p + (q - p) * (2f / 3f - tt) * 6f;
+        }
+        return p;
     }
 
     /**
@@ -1727,19 +2456,19 @@ public final class OutlineRenderer {
      * @return 已注册的纹理 location;拿不到像素时回退纯白矩形
      */
     private ResourceLocation shapeTextureFor(TextureAtlasSprite sprite, int color, boolean reduce, boolean mix,
-                                             boolean binaryAlpha) {
+                                             boolean binaryAlpha, int starfieldFrame) {
         NativeImage src = spriteOriginalImage(sprite);
         if (src == null) {
             // spriteOriginalImage 反射 originalImage 失败 → 回退 WHITE_TEXTURE(1×1 不透明)
             // → 8 方向平移画出整块矩形。本体直接渲染贴图(不依赖 originalImage)所以正常。
             // 2026-11-08:补节流诊断 —— 此回退此前完全静默,"方形轮廓"报障无从定位。
             logShapeFallback(sprite.contents().name(), "sprite-original-image-null");
-            return WHITE_TEXTURE;
+            return null;
         }
         int frame = this.spriteFrameTracker.getOrDefault(sprite.contents(), 0);
         return shapeTexture(sprite.contents().name(),
                 cropToFrame(src, sprite.contents().width(), sprite.contents().height(), frame),
-                color, reduce, mix, frame, binaryAlpha);
+                color, reduce, mix, frame, binaryAlpha, starfieldFrame);
     }
 
     /**
@@ -2038,10 +2767,16 @@ public final class OutlineRenderer {
      *         铁律 6.9"贴图提取失败禁止退 WHITE"同源 —— 调用方必须处理 null 并
      *         自行降级,禁止回退 WHITE_TEXTURE)
      */
-    private ResourceLocation shapeTextureForLocation(ResourceLocation texture, int color) {
+    private ResourceLocation shapeTextureForLocation(ResourceLocation texture, int color, int starfieldFrame,
+                                                     boolean mix) {
         int rgb = color & 0xFFFFFF;
-        boolean reduce = Config.OUTLINE_EXPOSURE_REDUCE.get();
-        ShapeKey key = new ShapeKey(texture, rgb, reduce, false, 0, false);
+        // 星空模式下曝光压暗不参与(rgb 固定 0xFFFFFF 入键,亮度由 Starfield 生成);
+        // 普通模式沿用配置。烘白(0xFFFFFF)同理不压暗(见 shapeTexture 归一化)。
+        boolean reduce = starfieldFrame < 0 && rgb != 0xFFFFFF && OutlinePackMeta.exposureReduce();
+        // key 须与 shapeTexture() 内部 key 完全一致(否则外层缓存永命中不了 →
+        // 每帧重读 PNG):frame=0;binaryAlpha=false→opacityQ=量化值。
+        int mixQ = mix ? mixStrengthQuantized() : 0;
+        ShapeKey key = new ShapeKey(texture, rgb, reduce, mixQ, 0, false, opacityQuantized(), starfieldFrame, 0);
         ResourceLocation cached = this.shapeTextures.get(key);
         if (cached != null) {
             return cached; // 已生成过:直接复用,不再读 PNG
@@ -2072,7 +2807,7 @@ public final class OutlineRenderer {
                         src.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
                     }
                 }
-                ResourceLocation loc = shapeTexture(texture, src, color, reduce, false, 0, false);
+                ResourceLocation loc = shapeTexture(texture, src, color, reduce, mix, 0, false, starfieldFrame);
                 src.close();
                 return loc;
             }
@@ -2137,6 +2872,21 @@ public final class OutlineRenderer {
      * @param argb        顶点颜色:静态路径传白色(描边色已烘焙进纹理),资源包动画路径
      *                    传当前帧描边色(纹理烘焙为纯白,色由顶点色携带)
      */
+    /**
+     * 扁平描边的 quad 发射(2026-12-13:回归"精灵相对 UV + 不平移顶点")。
+     * <p>
+     * UV 输出 {@code 0..1} 的精灵内部坐标(外形由调用方的对角平移决定,纹理投影
+     * 只影响采样到的 RGB);坐标<b>钳制</b>到 [0,1]:模组扁平模型常把 UV 写成 [0,1]
+     * 全图,不钳制会采到图集里相邻精灵(2026-08-16 事故防线)。
+     *
+     * @param sprite      精灵(提供 u0/u1/v0/v1 反算内部坐标)
+     * @param quad        模型 quad
+     * @param normal      面法线
+     * @param poseMatrix  当前 PoseStack 矩阵(含对角平移)
+     * @param consumer    顶点消费者
+     * @param tmp         复用的临时向量
+     * @param argb        顶点色(静态路径白;动画路径当前帧描边色)
+     */
     private static void emitQuadShape(TextureAtlasSprite sprite, BakedQuad quad, Vec3i normal,
                                       Matrix4f poseMatrix, VertexConsumer consumer, Vector3f tmp, int argb) {
         int[] vertices = quad.getVertices();
@@ -2149,13 +2899,18 @@ public final class OutlineRenderer {
             float z = Float.intBitsToFloat(vertices[i + 2]);
             float u = Float.intBitsToFloat(vertices[i + 4]);
             float v = Float.intBitsToFloat(vertices[i + 5]);
-            float ru = uw > 1e-6f ? (u - u0) / uw : 0.0f;
-            float rv = vh > 1e-6f ? (v - v0) / vh : 0.0f;
+            float ru = uw > 1e-6f ? clamp01((u - u0) / uw) : 0.0f;
+            float rv = vh > 1e-6f ? clamp01((v - v0) / vh) : 0.0f;
             Vector3f p = poseMatrix.transformPosition(x, y, z, tmp);
             consumer.addVertex(p.x(), p.y(), p.z(), argb, ru, rv,
                     OverlayTexture.NO_OVERLAY, FULL_BRIGHT,
                     normal.getX(), normal.getY(), normal.getZ());
         }
+    }
+
+    /** 标量钳制到 [0,1](UV 归一化用)。 */
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
     /**
@@ -2168,7 +2923,7 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_hand_outline",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.outlineShader))
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
                             .setTextureState(RenderStateShard.BLOCK_SHEET)
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -2177,6 +2932,27 @@ public final class OutlineRenderer {
                             .setLightmapState(RenderStateShard.NO_LIGHTMAP)
                             .createCompositeState(false));
             this.handOutlineRenderType = type;
+        }
+        return type;
+    }
+
+    /** 动画色物品(虹灯/资源包 cycle)3D 描边专用:采样 WHITE(纯描边色,不混物品贴图)。 */
+    private RenderType handOutlinePureRenderType;
+    private RenderType handOutlinePureRenderType() {
+        RenderType type = this.handOutlinePureRenderType;
+        if (type == null) {
+            type = RenderType.create("enchanted_outlines_hand_outline_pure",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
+                            .setTextureState(new RenderStateShard.TextureStateShard(WHITE_TEXTURE, false, false))
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            .setLightmapState(RenderStateShard.NO_LIGHTMAP)
+                            .createCompositeState(false));
+            this.handOutlinePureRenderType = type;
         }
         return type;
     }
@@ -2476,7 +3252,7 @@ public final class OutlineRenderer {
      * @param stack     物品(BEWLR)
      * @param pose      已复刻 display transform 的 PoseStack(与本体同变换)
      * @param color     描边 ARGB
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      * @return true = 已绘制描边
      */
     public boolean renderBewlrEntityOutline(ItemStack stack, PoseStack pose, int color, float thickness) {
@@ -2497,7 +3273,7 @@ public final class OutlineRenderer {
      * @param pose      已复刻 display transform 的 PoseStack(与本体同变换)
      * @param context   当前显示上下文(GUI/手持/GROUND/FIXED;捕获需与本体同 context)
      * @param color     描边 ARGB
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      * @return true = 已绘制描边
      */
     public boolean renderBewlrEntityOutline(ItemStack stack, PoseStack pose, ItemDisplayContext context,
@@ -2562,7 +3338,7 @@ public final class OutlineRenderer {
      * @param stack     物品(BEWLR)
      * @param pose      已复刻 display transform 的 PoseStack(与本体同变换)
      * @param color     描边 ARGB
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      * @return true = 已绘制描边;false = 无法解析(捕获已在调用方先尝试,不重复)
      */
     private boolean renderResolverFallback(ItemStack stack, PoseStack pose,
@@ -2894,7 +3670,8 @@ public final class OutlineRenderer {
         setOutlineAlphaBoost(2.0f);
         int packedColor = 0xFF000000 | (color & 0xFFFFFF);
         float scale = 1.0f + thickness * THICKNESS_SCALE * inflatePerThick;
-        VertexConsumer consumer = outlineBuffers.getBuffer(armorOutlineRenderType(texture, color));
+        RenderType diagRt = armorOutlineRenderType(texture, color);
+        VertexConsumer consumer = outlineBuffers.getBuffer(diagRt);
         pose.pushPose();
         try {
             for (ModelPart part : models) {
@@ -2941,15 +3718,35 @@ public final class OutlineRenderer {
             texture = WHITE_TEXTURE;
         }
         if (needVanillaShaderFallback()) {
-            // 逐物品覆盖:强制纯色的物品即使全局开混色也走纯色形状纹理
-            if (Config.ARMOR_PIXEL_COLOR_GLINT.get() && !ColorResolver.isSolidOutline(currentOutlinedItem())) {
-                // 混色开:采样原纹理(alpha 遮罩 + 颜色混合)。
-                // BUG1(2026-09-25):GPU 采样前统一做序列图首帧替换 —— mcmeta 动画贴图
-                // 注册到 TextureManager 的是整张 sheet,直接采样会画成全帧并集巨块。
+            // 逐物品覆盖:强制纯色的物品即使全局开混色也走纯色形状纹理;
+            // 动画色物品(虹灯/资源包 cycle)同样纯色(2026-12-05,与 3D/扁平对齐)
+            // 「混色强度」= 全局混色总开关(2026-12-13):0 时本路径也纯色,
+            // 否则玩家把滑条拉到 0 后盔甲/Geo 仍在混色(实机"调了也没用"根因)。
+            // 混色开(armorPixelColorGlint 且混色强度>0):采样原纹理(alpha 遮罩 +
+            // 颜色混合)。BUG1(2026-09-25):GPU 采样前统一做序列图首帧替换。
+            if (mixStrengthQuantized() > 0 && OutlinePackMeta.armorPixelColorGlint()
+                    && !ColorResolver.isSolidOutline(currentOutlinedItem())
+                    && !isAnimatedColor(currentOutlinedItem())) {
                 return worldEmissiveOutlineRenderType(animatedSampleTexture(texture));
             }
-            // 混色关:优先采样"描边色形状纹理"(保留原纹理 alpha 遮罩形状,纯描边色)
-            ResourceLocation shapeTex = shapeTextureForLocation(texture, color);
+            // 混色关:优先采样"描边色形状纹理"(保留原纹理 alpha 遮罩形状,纯描边色)。
+            // 动画色物品(fallbackCycle/逐物品 cycle/虹灯):烘焙色入 ShapeKey 缓存键,
+            // 逐帧连续变色会按帧重读 PNG + 重烘 + 注册纹理(爆炸)→ 烘白(键恒定),
+            // 颜色经顶点色传入(盔甲路径顶点色恒 packedColor,白 texel × 顶点色 =
+            // 纯动画色,数学等价;与扁平路径 animated 语义对齐,2026-12-06 修
+            // "cosmic 包 fallbackCycle 下盔甲描边呈内置观感")。
+            // 双路径转换器(2026-12-06):Path B 收口点 —— 盔甲/鞘翅/三叉戟/投掷物/
+            // Geo/BEWLR/TACZ 全部经本函数,统一由转换器决定星空帧;effect 声明时
+            // 顶点色时刻流动,纹理只承担亮度图。
+            // ⚠️ 动画色(虹灯/资源包 cycle)必须<b>烘白</b>(2026-12-13 回归修复):本路径
+            // 顶点色恒等于 color,若把 color 也烘进纹理 → 输出 = color × color
+            // (色相错、亮度平方衰减),且 color 逐帧变化 → ShapeKey 每帧不同 →
+            // 每帧重读 PNG + 重烘 + 注册纹理(2026-11-08 已修的缓存爆炸回归)。
+            boolean animated = isAnimatedColor(currentOutlinedItem());
+            boolean starfield = OutlineEffectConverter.starfieldActive(currentOutlinedItem());
+            ResourceLocation shapeTex = shapeTextureForLocation(texture,
+                    starfield || animated ? 0xFFFFFFFF : color,
+                    starfield ? Starfield.frame(System.currentTimeMillis()) : -1, false);
             if (shapeTex != null) {
                 return worldEmissiveOutlineRenderType(shapeTex);
             }
@@ -2974,7 +3771,7 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_armor",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.outlineShader))
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
                             .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -3046,7 +3843,14 @@ public final class OutlineRenderer {
      */
     RenderType geoOutlineRenderType(int color) {
         if (needVanillaShaderFallback()) {
-            ResourceLocation shapeTex = shapeTextureForLocation(WHITE_TEXTURE, color);
+            // 动画色物品:星空亮度图帧(与盔甲纯色分支同语义,Geo 纯几何壳上星图铺满)
+            // ⚠️ 动画色(虹灯/cycle)同样烘白:顶点色已携带 color,再烘进纹理即
+            // color × color 且逐帧爆形状纹理缓存(同 armorOutlineRenderType 注释)。
+            boolean animated = isAnimatedColor(currentOutlinedItem());
+            boolean starfield = OutlineEffectConverter.starfieldActive(currentOutlinedItem());
+            ResourceLocation shapeTex = shapeTextureForLocation(WHITE_TEXTURE,
+                    starfield || animated ? 0xFFFFFFFF : color,
+                    starfield ? Starfield.frame(System.currentTimeMillis()) : -1, false);
             // 防御(2026-10-10 契约变更:读失败返回 null):WHITE 是自有 1×1 资源,
             // 读取理论不可达;真失败时原样 WHITE 恰是纯几何壳的正确语义(alpha 全 1)
             return worldEmissiveOutlineRenderType(shapeTex != null ? shapeTex : WHITE_TEXTURE);
@@ -3056,7 +3860,7 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_geo",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.outlineShader))
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
                             .setTextureState(new RenderStateShard.TextureStateShard(WHITE_TEXTURE, false, false))
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -3090,7 +3894,7 @@ public final class OutlineRenderer {
      * @param entity    穿戴实体
      * @param slot      盔甲槽位
      * @param color     描边 ARGB
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      * @param baseModel 父级人形模型(骨骼姿势对齐源)
      * @return true = 已绘制描边
      */
@@ -3118,7 +3922,7 @@ public final class OutlineRenderer {
      * @param entity    穿戴实体
      * @param slot      盔甲槽位
      * @param color     描边 ARGB
-     * @param thickness 描边厚度(像素语义)
+     * @param thickness 描边厚度(相对物品宽度;见 {@link Config#THICKNESS})
      * @param baseModel 父级人形模型(骨骼姿势对齐源)
      * @return true = 已绘制描边
      */

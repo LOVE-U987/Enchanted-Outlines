@@ -36,6 +36,11 @@ import time
 
 import verify_common as vc
 
+# 本目录下的专项门禁模块（第 2 层护栏，蒸馏笔记 2026-12-06：提醒变护栏）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_lint  # noqa: E402
+import check_mixins  # noqa: E402
+
 
 # ==================================================================
 # 1. 编译门禁
@@ -130,6 +135,16 @@ def check_imageio_entry(reporter: vc.Reporter) -> None:
     """
     pattern = re.compile(r"\bImageIO\s*\.\s*read\s*\(")
     allowed_method = "readTextureFrame"
+    # 白名单:非描边遮罩语义的 ImageIO 读取(纯 UI 展示,无形状遮罩/序列图语义)。
+    # - OutlinePackSelectScreen#registerIcon: 资源包选择界面的 pack.png 图标,
+    #   仅上屏展示;包图标无 .mcmeta 动画,首帧裁剪无意义。
+    # - OutlinePackSelectScreen#registerBuiltinIconFromResource: 内置包卡的打包图标
+    #   资源(assets/enchanted_outlines/textures/outlinepack_icon/*.png),同样纯 UI
+    #   展示,无形状遮罩语义,也不是序列图。
+    allowed = {
+        ("OutlinePackSelectScreen.java", "registerIcon"),
+        ("OutlinePackSelectScreen.java", "registerBuiltinIconFromResource"),
+    }
     hits, outside = 0, 0
     for path in vc.iter_java_files():
         skel = vc.strip_java(vc.read_text(path))
@@ -137,7 +152,7 @@ def check_imageio_entry(reporter: vc.Reporter) -> None:
             hits += 1
             enclosing = vc.enclosing_method(skel, m.start())
             name = enclosing[0] if enclosing else "<unknown>"
-            if name != allowed_method:
+            if name != allowed_method and (os.path.basename(str(path)), name) not in allowed:
                 outside += 1
                 reporter.error(
                     "铁律 1",
@@ -489,12 +504,33 @@ def check_mixins_registration(reporter: vc.Reporter) -> None:
         reporter.error("mixin 注册", f"mixins.json 声明了 {name} 但 mixin 包内无此类 → 启动崩溃")
     unlisted = sorted(actual - declared - plugins)
     for name in unlisted:
-        reporter.warn(
-            "mixin 注册", f"mixin 包内的 {name} 未注册到 mixins.json → 注入静默失效",
+        # error 而非 warn(2026-12-06 事故):mixin 包内任何"非 mixin 的普通类"都会被
+        # Mixin 拒绝直接引用 —— 抛 IllegalClassLoadError,而描边入口 catch(Throwable)
+        # 会把它静默吞掉 → 世界/手持/盔甲描边全部消失且无报错(IrisShaderCompat 事故)。
+        # 普通辅助类必须放在 mixin 包之外(如 mod.compat / mod.outline)。
+        reporter.error(
+            "mixin 注册",
+            f"mixin 包内的 {name} 未注册到 mixins.json：若是普通类会被 Mixin 拒绝引用"
+            f"(IllegalClassLoadError)并可能被 catch 吞掉 → 必须移出 mixin 包",
             os.path.join(vc.MIXIN_DIR, f"{name}.java"),
         )
     if not missing and not unlisted:
         reporter.ok("mixin 注册", f"{len(declared)} 个 mixin 注册与目录完全对齐")
+
+
+def check_lint_gate(reporter: vc.Reporter) -> None:
+    """代码规范门禁：Checkstyle（50 行方法 / 命名 / 未用 import / TODO 残留）。"""
+    findings, errors = check_lint.run_lint()
+    for e in errors:
+        reporter.error("代码规范", e)
+    for f in findings:
+        if f["level"] == "error":
+            reporter.error("代码规范", f"{f['rule']} {f['file']}:{f['line']}: {f['msg']}")
+        elif f["level"] == "warn":
+            reporter.warn("代码规范", f"{f['rule']} {f['file']}:{f['line']}: {f['msg']}")
+    if not errors and not findings:
+        n = len(check_lint.collect_sources())
+        reporter.ok("代码规范", f"Checkstyle 通过（源文件 {n} 个，0 违规）")
 
 
 def check_required_tools(reporter: vc.Reporter) -> None:
@@ -635,6 +671,7 @@ def check_lang_keys(reporter: vc.Reporter) -> None:
 #: (分组, 说明, 检查函数)
 CHECKS: tuple[tuple[str, str, object], ...] = (
     ("compile", "编译门禁", check_compile),
+    ("lint", "代码规范 Checkstyle（50行/命名/未用import/TODO）", check_lint_gate),
     ("rules", "铁律 1   纹理读取禁用 NativeImage.read", check_native_image_read),
     ("rules", "铁律 1   ImageIO 单一入口", check_imageio_entry),
     ("rules", "铁律 1.5 序列图首帧裁剪", check_readtextureframe_crops),
@@ -644,6 +681,7 @@ CHECKS: tuple[tuple[str, str, object], ...] = (
     ("rules", "缓存登记 资源重载清理链", check_cache_registration),
     ("rules", "铁律 7   配置缓存失效", check_markchanged_invalidates),
     ("rules", "mixin 注册一致性", check_mixins_registration),
+    ("rules", "mixin 目标存在性（先查源码再注入）", check_mixins.check_all),
     ("rules", "铁律 6.9 描边厚度语义一致", check_thickness_semantics),
     ("rules", "铁律 8   验证工具自洽", check_required_tools),
     ("i18n", "配置 / 语言键一致性", check_lang_keys),
@@ -651,6 +689,7 @@ CHECKS: tuple[tuple[str, str, object], ...] = (
 
 GROUP_TITLES = {
     "compile": "编译门禁",
+    "lint": "代码规范确定性检查（Checkstyle）",
     "rules": "渲染架构铁律静态扫描",
     "i18n": "配置与语言键一致性",
 }
@@ -698,7 +737,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="verify",
         description="Enchanted Outlines 自动化验证系统（编译门禁 + 渲染铁律扫描 + 配置/语言一致性）",
-        epilog="专项工具：check_png_format.py / check_texture_alpha.py / check_png_trns.py / analyze_screenshot.py",
+        epilog="专项工具：check_png_format.py / check_texture_alpha.py / check_png_trns.py / analyze_screenshot.py / "
+               "check_kb_notes.py（知识库笔记格式，独立运行）",
     )
     parser.add_argument("--only", default="", metavar="组",
                         help="只跑指定分组，逗号分隔（compile,rules,i18n）；默认全部")

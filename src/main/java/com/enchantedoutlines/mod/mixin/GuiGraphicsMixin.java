@@ -56,6 +56,13 @@ public abstract class GuiGraphicsMixin {
         if (stack.isEmpty()) {
             return;
         }
+        // 预览窗口放行(round 2 修复:主菜单 player/level 为 null 时预览无轮廓):
+        // 轮廓包预览屏的 renderItem 无实体上下文,与 JEI 幽灵同款 entity==null;
+        // 预览标记在位时放行(getModel 对 null entity/level 与 renderFakeItem 同路径)。
+        // 非预览的 entity==null(JEI 幽灵等)仍跳过,行为不变。
+        if (entity == null && !OutlineRenderer.isPreviewRender()) {
+            return;
+        }
         // Sodium 动画纹理兼容(2026-10-25):附魔物品精灵标记 active,防"仅动画可见纹理"
         // 优化冻结附魔物品动画。独立于描边总开关(冻结与描边无关),内部自行做门禁。
         SodiumCompat.markStackSprites(stack, level, entity, seed);
@@ -81,13 +88,33 @@ public abstract class GuiGraphicsMixin {
         }
     }
 
-    /** GUI 描边主体(异常由调用方兜底)。 */
+    /**
+     * GUI 下特殊物品的模型替换(与 ItemRenderer.render 同源):三叉戟/望远镜用完整
+     * 模型,盾牌是 BEWLR 用近似盒模型(2026-12-06 拆出自 renderOutlineInner,方法长度门禁)。
+     */
+    private static BakedModel specialGuiModel(ItemStack stack, BakedModel model, ItemRenderer itemRenderer) {
+        if (stack.is(Items.TRIDENT)) {
+            return itemRenderer.getItemModelShaper().getModelManager().getModel(TRIDENT_MODEL);
+        }
+        if (stack.is(Items.SPYGLASS)) {
+            return itemRenderer.getItemModelShaper().getModelManager().getModel(SPYGLASS_MODEL);
+        }
+        if (stack.is(Items.SHIELD)) {
+            // 传当前解析出的模型 transforms(GUI 下 blocking/non-blocking 同用 gui display,无差异)
+            return OutlineRenderer.INSTANCE.shieldModel(model.getTransforms());
+        }
+        return model;
+    }
+
+    /** GUI 描边主体(异常由调用方兜底;entity 门禁已由 HEAD 注入判定,此处不再重复)。 */
     private static void renderOutlineInner(GuiGraphics self, LivingEntity entity, Level level, ItemStack stack,
                                            int x, int y, int seed, int quadSize) {
-        if (stack.isEmpty() || entity == null || !Config.ENABLE.get()) {
+        if (stack.isEmpty() || !Config.ENABLE.get()) {
             return;
         }
-        int color = ColorResolver.resolve(stack);
+        // 预览覆盖(2026-12-06,轮廓包内置卡实时预览):预览窗口内用覆盖色
+        // (预览物品未附魔,正常取色会返回 -1);非预览 = 原路径。
+        int color = OutlineRenderer.previewColorOrResolve(stack);
         if (color == -1) {
             return;
         }
@@ -106,16 +133,7 @@ public abstract class GuiGraphicsMixin {
         if (thickness <= 0f) {
             return;
         }
-        // 三叉戟/望远镜在 GUI 下用完整模型渲染,复刻 ItemRenderer.render 的替换;
-        // 盾牌是 BEWLR,用近似盒模型描边
-        if (stack.is(Items.TRIDENT)) {
-            model = itemRenderer.getItemModelShaper().getModelManager().getModel(TRIDENT_MODEL);
-        } else if (stack.is(Items.SPYGLASS)) {
-            model = itemRenderer.getItemModelShaper().getModelManager().getModel(SPYGLASS_MODEL);
-        } else if (stack.is(Items.SHIELD)) {
-            // 传当前解析出的模型 transforms(GUI 下 blocking/non-blocking 同用 gui display,无差异)
-            model = OutlineRenderer.INSTANCE.shieldModel(model.getTransforms());
-        }
+        model = specialGuiModel(stack, model, itemRenderer);
         // ⚠️ 先取 GUI 视角子模型(2026-08-09 XIM 资源包兼容):资源包可用
         // neoforge:separate_transforms loader 把物品拆成多视角子模型(灾变武器 GUI = 2D
         // 平面 item/generated,手持 = 3D builtin/entity base)。本体 GuiGraphics.renderItem

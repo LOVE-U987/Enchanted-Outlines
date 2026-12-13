@@ -60,6 +60,52 @@
             "values": [
                 0.0
             ]
+        },
+        {
+            "name": "GameTime",
+            "type": "float",
+            "count": 1,
+            "values": [
+                0.0
+            ]
+        },
+        {
+            "name": "EffectMode",
+            "type": "int",
+            "count": 1,
+            "values": [
+                0
+            ]
+        },
+        {
+            "name": "EffectColor0",
+            "type": "float",
+            "count": 4,
+            "values": [ 1.0, 1.0, 1.0, 1.0 ]
+        },
+        {
+            "name": "EffectColor1",
+            "type": "float",
+            "count": 4,
+            "values": [ 1.0, 1.0, 1.0, 1.0 ]
+        },
+        {
+            "name": "EffectColor2",
+            "type": "float",
+            "count": 4,
+            "values": [ 1.0, 1.0, 1.0, 1.0 ]
+        },
+        {
+            "name": "EffectColor3",
+            "type": "float",
+            "count": 4,
+            "values": [ 1.0, 1.0, 1.0, 1.0 ]
+        },
+        {
+            "name": "EffectParams",
+            "type": "float",
+            "count": 4,
+            "values": [ 0.303, 1.0, 8.33, 400.0 ]
         }
     ]
 }

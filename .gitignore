@@ -46,3 +46,4 @@ compat-libs/
 # VERIFY 验证工具 (tools/)
 __pycache__/
 *.pyc
+tools/lib/*.jar

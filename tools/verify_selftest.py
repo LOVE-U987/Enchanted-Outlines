@@ -211,7 +211,9 @@ class SelfTest:
         self.expect_error("铁律 6.7 未闭合批次被捕获", "铁律 6.7", report)
         self.expect_error("铁律 7   markChanged 缺失效被捕获", "铁律 7", report)
         self.expect_error("铁律 6.9 厚度裸系数被捕获", "铁律 6.9", report)
-        self.expect_warn("mixin 注册  未注册类告警", "mixin 注册", "VerifySelfTest", report)
+        # 2026-12-06:该检查由 warn 升级为 error(普通类放在 mixin 包内会让 Mixin
+        # 抛 IllegalClassLoadError 并被描边入口 catch 吞掉 → 世界描边静默消失)
+        self.expect_error("mixin 注册  未注册类被捕获", "mixin 注册", report)
         os.remove(self.fixture_outline)
         os.remove(self.fixture_mixin)
 
