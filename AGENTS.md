@@ -77,9 +77,11 @@
      「距离 + 最近轮廓像素索引」,alpha 渐隐与色相强度共用,结构上不可能分叉。
   3. `emitQuadShape` 输出<b>精灵相对 UV 并钳制到 [0,1]</b>:模组 [0,1] 全图 UV 必须先
      归一化,不钳制会采到图集相邻精灵(整块色块事故)。
-  4. <b>位移下限 1 texel</b>(`flatOutlineOffset` = `max(thickness×0.5/16, 1/贴图边长)`):
-     thickness=1 在 16×16 贴图上只有 0.5 texel,亚 texel 平移会采样到半透明边缘像素
-     → 描边破碎发白(实机与"多余白色部分"同源)。
+  4. <b>厚度线性可调（2026-12-19 取消旧 1 texel 位移下限）</b>：
+     `flatOutlineOffset` = `thickness×0.5/16`（相对物品宽度，不再有旧 `max(..., 1/贴图边长)`
+     下限 —— 旧下限使 16×16 贴图 thickness<2 全被抬到 1 texel，厚度无法调细）。
+     亚 texel 平移的采样发虚由<b>形状纹理 4× 最近邻超采样</b>（`FLAT_SHAPE_UPSCALE`，
+     仅 atlas 精灵形状纹理）解决：alpha 边界过渡从 1 texel 缩到 0.25 texel，形状逐 texel 不变。
 - **禁止**:
   - 为某个颜色模式<b>另写一套形状烘焙</b>(事故 B:两套实现 = 两个外形);
   - 用<b>模型原始 UV</b> 直接采样图集;把动态色(虹灯/cycle)烘进形状纹理缓存键
@@ -113,6 +115,43 @@
 - 参考实现:`OutlineRenderer.renderGeoModelOutline` / `renderAzureLibArmorOutline` /
   `renderGeckoLibArmorOutline` 全部用 `armorOutlineRenderType`。
 
+### 3.7 光影 fallback 的纯白路径必须逐 sprite 绑定 alpha 形状纹理(零厚度贴片模型)
+- **事故(2026-11-08)**:光影(Iris)+ 混色关时,杜鹃花等平面/十字模型物品描边在下部稀疏贴图区
+  透出整块实心矩形。两层根因缺一不可:① 几何层:零厚度贴片正反面法线和=0 → `prepareExpand`
+  外扩量恒为零(根本没有外扩环);② 纹理层:光影 fallback 的"纯白纯色"分支整模型绑 1×1 不透明
+  `WHITE_TEXTURE`,本体贴图透明处把实心矩形透出来。
+- **规则**:fallback 纯白路径必须逐 sprite 绑定"烘白形状纹理(源贴图 alpha)+ 顶点色"
+  (`shapeTextureFor(sprite, 0xFFFFFFFF, false, false, opaque)` → `worldEmissiveOutlineRenderType(shapeTex)`);
+  `renderVertexNormalExpand` 按 quad 子集发射(`ModelGeometry.spriteQuadIndices`);
+  无 sprite 的 quad 防御性沿用纯白外扩;盾牌/三叉戟(全不透明 stone 精灵)保持 WHITE 纹理不变。
+- 排查"描边画成实心块/方形"三层:① 形状来源(alpha 遮罩有没有) → ② 采样纹理(是否绑了无遮罩的
+  纯白/1×1) → ③ 几何外扩是否退化(零厚度贴片法线和为零)。
+- 降级分支必须留痕:静默 WHITE 回退一律带节流日志(`logShapeFallback` / `logTextureReadFailure`)。
+
+### 3.8 颜色只能由一处承担(顶点色带色 → 纹理必须烘白;动态值不进形状缓存键)
+- **事故(2026-12-13)**:抽包重构把 `renderFlatOutlineShape` 的 reduce 改成 `!mix` → 无光影静态
+  扁平描边被压暗;动画色在盔甲/Geo 路径被烘进纹理(顶点色又乘同一个颜色 → 颜色二次衰减 +
+  ShapeKey 含颜色 → 每帧重烘)。
+- **规则**:顶点色承担颜色时必须烘白;纹理承担颜色时顶点色必须为白;`shapeTexture` 与
+  `shapeTextureForLocation` 缓存键同一口径且 `rgb=0xFFFFFF` 恒不压暗;动态色(虹灯/cycle)永远
+  不进形状缓存键(烘白 + 顶点色);3D 纯色路径对动画色跳过 `darkenByLuma`。
+- 修颜色来源这类横切逻辑前先按语义表逐路径过一遍(GUI / 无光影 / 光影×混色开关),禁止过度修复
+  把正当的混色功能写死;「混色不明显」先用 PIL 算贴图平均亮度(0.29 vs 0.7+ 一目了然)。
+- 抽包/重构的"等价改写"必须逐参数对照(编译过、检查过、无异常依然可能悄悄改掉颜色)。
+
+### 3.9 资源包自定义轮廓(逐物品 json 覆盖)只认固定命名空间的扫描
+- **事故(2026-10-31)**:`SimpleJsonResourceReloadListener` 的目录参数相对**任意命名空间** ——
+  传 `"enchanted_outlines/outlines"` 扫的是 `assets/<任意ns>/enchanted_outlines/outlines/**`
+  (多一层嵌套) → 定义静默零命中、无任何报错。
+- **规则**:固定命名空间子目录扫描继承 `SimplePreparableReloadListener`,用
+  `FileToIdConverter.json("outlines").listMatchingResources(rm)` 全命名空间列出后按
+  key 命名空间 == enchanted_outlines 过滤;路径映射(命名空间/目录/文件)逐层核对;
+  自定义 reload listener 必须打"已加载 N 个"日志(N>0)作诊断信号。
+- 动画色路径:形状纹理缓存键含烘焙色 → 动画物品烘 rgb=白形状纹理 + 顶点色逐帧染色
+  (`emitQuadShape` argb 参数)。
+- 次要事实:1.21.1 无 `GsonHelper.getInt`(用 `getAsInt`);`RegisterClientReloadListenersEvent`
+  方法名是 `registerReloadListener`;资源包 pack_format(1.21.1)= 34。
+
 ### 6.10 mixin 包里不得放普通类(违反即世界描边静默全灭)
 - **事故(2026-12-06)**:`IrisShaderCompat`(普通辅助类)被放进 mixin 包
   `com.enchantedoutlines.mod.mixin.iris` → Mixin 抛
@@ -128,6 +167,35 @@
     会让"描边消失"完全无从定位;
   - `verify.py` 的「mixin 包内有未注册类」已是 error 级门禁(普通类必然触发
     IllegalClassLoadError),新增 mixin 包时注意不要把辅助类放进去。
+
+### 6.11 MixinExtras @WrapOperation 的第 0 参是 INVOKE 的 owner(不是宿主类)
+- **事故(2026-11-01)**:给 `@WrapOperation` 写 wrapper 时把第 0 参写成宿主 mixin 类 → 启动 FATAL
+  `InvalidInjectionException ... Found unexpected argument type GuiGraphics at index 0, expected ItemRenderer`。
+- **规则**:`@At("INVOKE")` 包裹实例方法调用时,wrapper 第 0 参 = 被调用方法的接收者类型(owner),
+  不是所在类;静态方法无 owner 参;`@Inject` handler = 目标方法自身参数 + CallbackInfo。
+- 编译期不报错(纯运行期字节码签名比对),静态门禁抓不到 → 改了 `@WrapOperation` 必须实机启动验证。
+
+### 6.12 世界描边必须写深度并沿相机视线后推(违反即展示框背板/云朵/水面盖住描边)
+- **事故(2026-12-19 实机反馈)**:①物品展示框里的描边在背景是展示框背板时透明(侧看正常,有无光影均有);
+  ②光影下轮廓背景是云朵时透明(部分光影包水面同现)。
+- **根因**:世界描边 RenderType 全部 `WriteMaskState(COLOR_WRITE)`(不写深度)。
+  展示框背板(`Sheets.solidBlockSheet()`)在共享 BufferSource 中后于描边 flush → 背板盖掉描边;
+  Iris/Photon composite 用 `depthtex1 == 1.0` 判天空(云端 `clouds_apparent_distance < view_distance`
+  时把云合在 translucent 层之上)→ 不写深度 = 远平面 = 被当成天空 → 云/水盖住描边。
+- **规则**:
+  - 世界描边 RenderType(GUI 除外)一律 `COLOR_DEPTH_WRITE`,并登记到
+    `OutlineRenderer.worldDepthWriteTypes`;描边专用 `OutlineBufferSource` 对登记 RT 返回
+    `DepthPushConsumer`,把顶点位置以相机为原点缩放 `p × (1 + push/|p|)`(透视下屏幕 x/y
+    与 UV 不变,仅视距 +push);
+  - **push 必须 > 外扩壳朝相机的最大位移**(否则本体后画被描边深度挡住):新增外扩发射器
+    必须调用 `raiseWorldDepthPush(位移 + 0.01f)`;每入口 `setOutlineAlphaBoost` 重置为 0.02;
+  - 自定义 shader 无 GL alpha test → `outline.fsh` 新增 `OutlineDepthWrite` uniform 并在为 1 时
+    丢弃 `a < 0.05`(否则整块矩形 quad 写深度);GUI 路径恒为 0;旧包覆盖的 `outline.fsh`
+    缺该 uniform 时世界 RT 退回 `COLOR_WRITE`(向后兼容);
+  - GUI / preview 路径用独立 COLOR_WRITE RT(`handOutlineRenderType` / `guiOutlineRenderType` /
+    `armorGuiRenderTypes` / `geoGuiRenderTypes`),禁止把 GUI RT 登记进后推集合;
+  - 新缓存均须在 `invalidateCaches()` 清空(`worldDepthWriteTypes` / `worldShapeRenderTypes` /
+    `armorGuiRenderTypes` / `geoRenderTypes` / `geoGuiRenderTypes` / 世界版手持 RT 字段)。
 
 ## 性能优化纪律
 
@@ -448,6 +516,10 @@
   日期合法、蒸馏笔记必含来源与许可证;沉淀入库前先跑)。
 - 截图分析用 `tools/analyze_screenshot.py`(统计描边色像素密度判断实心/轮廓;
   `--expect outline|solid` 可作回归断言,判定不符退出码 1)。
+- 离线轮廓算法检查用 `tools/check_outline_algorithm.py`(**非 jar 环境**、纯 Python 复刻
+  扁平描边算法):源码不变量校验(厚度/4 对角平移/形状烘焙/色相上限/ABGR 打包/曝光/
+  alpha 阈值)+ 渲染路径支持矩阵与跳过条件 + 贴图离线模拟,输出 **AI 可读**的 ASCII
+  轮廓网格与 JSON(`-t <png/目录> --json --out file.json`);不依赖 AI 读图。
 - ⚠️ VERIFY 只做**静态**验证,**不替代实机跑游戏**(见下方"构建与测试")。
   渲染视觉结论一律以实机为准,静态门禁只保证"不违反已知铁律 + 能编译"。
 
@@ -486,6 +558,55 @@ TaCZ 型(自绘 + IFP 第一人称旁路 + LOD/附件代码级换模)→ `TaczGu
 走查(mixin/tacz/ 注入,TACZ 缺席时不应用)。
 拆分是<b>行为保持</b>的:渲染语义/批次闭合/缓存清理纪律逐条对照铁律自查;
 mixin 文件与 OutlineRenderer 公有门面签名不得动(mixin 零改动约定)。
+
+## 1.20.1 Forge 移植分支铁律(milestone/1.20.1-forge)
+
+> 适用:在 `milestone/1.20.1-forge` 分支工作、或改动 1.20.1 共享代码时。来源:2026-11-29 移植批次。
+
+### P1. 按名字符串反射原版类 = SRG 雷(dev 正常、正式静默失败)
+- 1.20.1 正式环境跑 SRG 名(dev 跑官方名) → `getDeclaredField|getField|getMethod` 凡是 Class 来自
+  `net.minecraft.*` 的按名反射全部改双名候选/类型解析;有公开 getter(如 Forge 自加的
+  `getOriginalImage()`)优先走 getter;SRG 名从 `build/createSrgToMcp/output.srg` 查。
+- 移植后全模块 grep `getDeclaredField|getField|getMethod` 复检。
+
+### P2. jarJar 产出未 reobf —— dev 全绿 / 生产全炸
+- ForgeGradle 6:`jarJar` 打的是未重映射 class;`reobfJar` 不触发 jarJar → 部署必须用
+  `reobfJarJar` 产物(或 `-all.jar` 含 `META-INF/jarjar/mixinextras-forge-*.jar`)。
+- 部署 jar 自检:`unzip -p <jar> '.../OutlineRenderer.class' | grep -c 'm_[0-9]*_'` 必须 > 0
+  (`forge-1.20.1/build.gradle` 已有 `verifyReobfJarJar` 字节码门禁)。
+- `reobfJar` 增量失效:出部署 jar 后必须核对 jar 内 class 条目时间戳(`unzip -l`),
+  不只看 `build/libs` 目录时间;必要时 `clean reobfJar`。
+
+### P3. static final 反射缓存会被类加载时序钉死
+- `static final` 在类加载瞬间求值(mod 构造期,早于 Oculus 就绪)→ 失败后永久钉死 null →
+  光影检测恒 false → 光影下走错路径且日志无异常。
+- 反射面必须**懒加载**(渲染期首次调用解析,双重检查锁 + volatile);
+  「反射失败」与「未解析」分开建模。
+
+### P4. 顶点格式与 RenderType 是运行期契约(编译期查不出)
+- 1.20.1 `BufferBuilder.endVertex()`(SRG `m_5752_`)强校验元素填满:少写 →
+  `IllegalStateException("Not filled all elements of the vertex")`,多写错位。
+- `ModelPart.Cube.compile` / TaCZ `cube.compile` 写 14 参全格式(NEW_ENTITY)→ 只能用 NEW_ENTITY RT;
+  自写顶点的路径可用 `POSITION_COLOR_TEX` 三元素。
+- 同一方法内三处状态(混色门禁 / RT 选择 / 发射格式)必须来自**同一个 `fallback` 局部变量**;
+  每次改 RT 手工核对「RT 格式 ↔ 发射格式」。
+
+### P5. 光影下只画 Iris 认识映射的原版程序;采样纹理决定颜色
+- Iris/Oculus gbuffer 阶段跳过未映射的基础程序(`position_color_tex` 世界上下文消失、GUI 屏幕空间正常)
+  → 「GUI 里能看到」不能证明世界里能画。
+- emissive fsh = `texel.rgb × vertexColor` → 采样物品原纹理必然染色(混色);
+  采样形状纹理(纯描边色 + alpha 遮罩)才恒纯色 —— 纯色语义靠「采样哪张纹理」保证,不靠「选哪个 shader」。
+- 「光影兼容模式专属」的行为(`outlineExposureReduce` 压暗)加 `&& needVanillaShaderFallback()` 门禁,
+  移植后逐条核对(漏过 → 盾牌比剑暗)。
+
+### P6. 1.20.1 core shader JSON / 判定日志 / 排查
+- 1.20.1 core shader JSON **必须有 `"attributes"` 数组**(1.21.1 已移除);原版实体 vsh 的
+  UV1/UV2 是 `in ivec2` → core shader JSON 不能跨版本共享。
+- 1.20.1 暂全线禁用自定义 outline shader,走原版 emissive + 烘焙描边色的形状纹理(v2 实机验证)。
+- 「日志无异常 + 视觉完全消失」→ 先怀疑某分支根本没执行;光影类问题加节流判定日志一次定论,
+  用完删除。
+- 1.20.1 源码:`forge-<ver>-decomp.jar`(SRG 名 .java);正式实例用 minecraft-launcher-lib +
+  Forge installer `--installClient` 搭本地正式实例验证。
 
 ## 构建与测试
 

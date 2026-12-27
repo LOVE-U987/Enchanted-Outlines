@@ -1,10 +1,80 @@
 # Enchanted Outlines Changelog
 
 ---
-## v0.3.0
+## v1.0.0
 
-## 未发布
+### 修复:扁平描边厚度无法调细 —— 取消 1 texel 位移下限,改形状纹理 4× 超采样(2026-12-19 反馈)
 
+- **现象**:`thickness` 调到小于 2 时平面物品描边宽度不再变化(16×16 贴图上 0.5/1/1.5/2 全部
+  看起来一样) —— 2026-12-13 加入的 `flatOutlineOffset` 下限 `max(thickness×0.5/16, 1/贴图边长)`
+  把所有小于 1 texel 的位移抬到 1 texel。
+- **根因**:亚 texel 平移会让 16×16 形状遮罩经 GPU 双线性采样落在 1 texel 宽度的渐变区 →
+  描边破碎发白(当时实机);但直角切线式下限把正常调细也封死了。
+- **修复**:
+  - `flatOutlineOffset(thickness)` 改为纯线性 `thickness × 0.5 / 16`(删除 `MIN_OUTLINE_TEXELS`);
+  - 新增 `FLAT_SHAPE_UPSCALE = 4`:atlas 精灵形状纹理烘焙后经 `upsampleNearest` 最近邻
+    放大 4× 再注册(形状逐 texel 不变,alpha 边界过渡从 1 texel 缩到 0.25 texel),
+    亚 texel 位移也能清晰成像;独立纹理(盔甲/鞘翅/三联戟/BEWLR,×1)不变;
+  - `ShapeKey` 的旧占位字段 `dilate` 改名为 `upscale` 入键,纹理名加 `_u4` 后缴;
+  - 同步 `tools/check_outline_algorithm.py` 的 `flat_offset_texels` 与不变量
+    (`flat-offset-formula` 改线性 + 新增 `const-flat-upsample` / `flat-upsample-use`,
+    删除 `const-min-texels`),AGENTS.md 3.5 第 4 条同步。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误;
+  `python tools/check_outline_algorithm.py` PASS。**需实机确认**:thickness 0.5/1/1.5 描边
+  能否逐档变细且不破碎发白。
+
+### 修复:世界描边不写深度导致展示框背板 / 云朵 / 水面盖住轮廓(2026-12-19 实机反馈)
+
+- **现象**:
+  1. 物品展示框里的描边在背景是展示框本体(背板)时透明,侧看(背景不在背板上)正常;有无光影均有;
+  2. 光影下轮廓背景是云朵时轮廓变透明(部分光影包水面同现)。
+- **根因**:世界描边 RenderType 全部 `WriteMaskState(COLOR_WRITE)`(不写深度)。
+  - 展示框:背板(`Sheets.solidBlockSheet()`)在共享 BufferSource 里后于描边 flush,背板
+    深度比描边近且描边无深度 → 背板直接盖掉描边;背景不是背板时无物遮盖所以可见;
+  - 光影云朵/水面:Iris/Photon 的 composite 用 `depthtex1 == 1.0` 判天空(Photon
+    `c1_blend_layers.fsh: is_sky = back_depth == 1.0`,且 `clouds_apparent_distance <
+    view_distance` 时把云合在 translucent 层之上);不写深度 → 深度仍是远平面 1.0 →
+    云被判定在描边前面覆盖之。半透明地形(水)后画同理。
+- **修复**:世界描边一律写深度(`COLOR_DEPTH_WRITE`),顶点沿相机视线后推
+  `worldDepthPush`(以相机为原点缩放位置 `p × (1 + push/|p|)`:透视投影下屏幕 x/y
+  与纹理坐标完全不变,仅视距增加 push):
+  - `OutlineBufferSource`(描边专用 BufferSource 子类):对登记在 `worldDepthWriteTypes`
+    的世界描边 RenderType 返回 `DepthPushConsumer`(逐顶点后推);
+  - 后推量必须 > 外扩壳朝相机的最大位移(否则本体后画时被描边写入的深度挡住):
+    `renderVertexNormalExpand`(offset+ε)、`renderPartInflated`((perCubeScale-1)×半对角线)、
+    `GeoOutline`、`LionfishOutline`、`BewlrCapture` v1/v2、`TaczGunOutline` 各自
+    `raiseWorldDepthPush(...)`;每次绘制入口 `setOutlineAlphaBoost` 重置为 `0.02`;
+  - 自定义 shader 无 GL alpha test → `outline.fsh` 新增 `OutlineDepthWrite` uniform:
+    为 1 时 `a < 0.05` 的透明像素 `discard`(否则整块矩形 quad 都写深度);GUI 路径恒 0;
+    旧轮廓包覆盖的 `outline.fsh` 未声明该 uniform → 世界 RT 退回 `COLOR_WRITE`(旧行为);
+  - GUI / preview 路径保持 `COLOR_WRITE` 与原有 RT(`handOutlineRenderType` /
+    `guiOutlineRenderType` / `armorGuiRenderTypes` / `geoGuiRenderTypes`),不进后推集合。
+- **铁律**:AGENTS.md 新增 6.12「世界描边必须写深度并沿相机视线后推」;Checkstyle
+  MethodLength 存量基线仅同步行号(`suppressions.xml`),未新增豁免。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误(1 条既有 mixin
+  warn);**需实机确认**:展示框(有无光影)、光影下云朵/水面背景的描边可见。
+
+### 新增:离线轮廓算法检查脚本 —— 非 jar 环境 · AI 可读轮廓数据(2026-12-18)
+
+- **新工具**:`tools/check_outline_algorithm.py`(不启动游戏/不构建 jar,纯 Python + Pillow + 源码静态扫描)。
+- **算法不变量**:从 `OutlineRenderer.java` 骨架文本校验 24 项不变量(THICKNESS_SCALE / 4 对角
+  `DIAG_OFFSETS` / `flatOutlineOffset` 公式 / 混色判定与 0.70 封顶 / 灰色保护 / 距离场半径 /
+  alpha 渐隐与 `BINARY_ALPHA_MIN=32` / ABGR 打包不互换 R-B / 曝光压暗 0.35..1.0 /
+  `computeEdgeField` 播种 / UV clamp01 / 单一烘焙来源);不经游戏即可发现"改坏算法"。
+- **渲染路径支持矩阵**:静态扫描 mixin 与派发链,校验 GUI 扁平/3D/BEWLR、手持(含
+  BEWLR/3D)、GROUND/FIXED、盔甲(原版/GeckoLib/AzureLib)、鞘翅、投掷三叉戟、盾牌/三叉戟/
+  望远镜近似模型、捕获/Lionfish/静态模型/Geo、TaCZ 走查、Sodium 动画纹理兼容均有描边入口;
+  同时校验路径依赖的 mixin 已注册(未注册即注入失效 = 不支持渲染),列出 13 条已知跳过条件。
+- **贴图离线模拟**:纯 Python 复刻 `computeEdgeField → bakeShapeTexture → 4 对角平移`,输出
+  **AI 可读**轮廓数据(`ascii.body` / `ascii.composite` / `ascii.color_map` + 颜色图例)、
+  指标(贴合距离/边界覆盖率/填充率/孤立碎片/孔洞)与检查结论(`shape-hugs`/`shape-not-solid`/
+  `shape-connected`/`shape-hole`/`color-pure`/`color-mix`/`alpha-formula`);支持
+  `--texture <png|目录>`、`--color/--thickness/--mix/--opacity/--binary/--reduce`、
+  `--json --out file.json`。
+- **自检**:内置 6 个合成用例(剑形/1px 细线/方环/两块分离/半透明边/全不透明)+ 不变量
+  匹配器负向注入(4 个注入违规均被捕获);`check_kb_notes` 同款思路——检查本身也要能抓到违规。
+- **登记**:`tools/verify_common.py::REQUIRED_TOOLS` 加入该工具;`tools/README.md`、
+  `AGENTS.md` 铁律 8 补充说明;`verify --no-compile` 0 错误(1 条既有 mixin warn)。
 ### 修复:同一物品「手持 vs 世界」描边外形不一致 —— 混色退回单一烘焙(2026-12-13 实机收官)
 
 - **现象(用户三轮定位)**:钻石长矛手持与世界(展示框/GROUND)描边外形不一致;
@@ -89,27 +159,31 @@
   0 错误(1 条既有的原版 mixin 目标 warn)。Checkstyle 存量基线仅同步 `shapeTexture`
   行号(同一方法,未新增豁免)。渲染观感需实机确认(见下)。
 
-### 修复:光影下第一/第三人称手持描边时隐时现闪烁(2026-12-13 反馈)
+### 修复:光影下第一/第三人称手持描边时隐时现闪烁(2026-12-13 反馈,2026-12-18 定稿)
 
-- **根因**:`needVanillaShaderFallback()` 原判定为 `isShaderPackInUse() &&
-  !isUnknownShadersAllowed()` —— Iris 侧 `allowUnknownShaders=true` 时仍走自定义
-  core shader。Iris 对未知 shader 不跳过时会把渲染目标绑回 gbuffer
-  (`MixinShaderInstance.onTail → bindDefault()`),而 `outline.fsh` 只有一个输出
-  (location 0)→ 只写 colortex0,colortex1..N(法线/光照/材质)保留上一次地形/实体
-  绘制的脏数据 → 光影 composite 结果随视角/背景跳变 = 闪烁。不开光影没有 gbuffer,
-  自定义 shader 直写主 framebuffer,故正常。
-- **修复**:光影激活时**恒走内置 emissive 兼容通道**(vanilla shader 被 Iris 替换为
-  gbuffer 程序,写完整 gbuffer),不再参考 Iris 的 `allowUnknownShaders` —— 该开关在
-  `config/iris.properties`,模组配置无法覆盖,正是「所有配置项都修不好」的原因。
-- **全自动,无开关**(2026-12-13 用户决策):删除 `irisShaderCompat` 配置项与配套的
-  Iris 强制放行 mixin 整套(`IrisShaderSkipMixin` / `IrisMixinPlugin` /
-  `IrisShaderCompat` / `enchanted_outlines.iris.mixins.json` / mods.toml 注册) ——
-  光影下走哪条通道由检测结果决定,玩家零配置;旧 TOML 里的
-  `irisShaderCompat = true` 会被忽略(NeoForge 丢弃未知键)。
-- 新增常驻诊断日志:光影状态变化时打一条 `shaderPackInUse` / `allowUnknownShaders` /
-  实际描边通道,报障附 latest.log 即可定位走的是哪条路径(未安装 Iris 不打)。
-- 已知取舍:光影下描边为 emissive 半透明发光样式(alpha boost / 纯色实心只在无光影
-  下生效)。
+- **现象**:开光影包(Photon / Complementary + Euphoria 等)时,第一/第三人称手持附魔
+  物品的描边时隐时现;观感像「两层,一层在闪一层稳定」;不开光影正常。
+- **根因(反编译 Iris 1.8.14 + 光影包源码)**：光影激活时世界/手持描边退到内置
+  `entity_translucent_emissive` 通道,而 `MixinGameRenderer#iris$overrideEntityTranslucentEmissiveShader`
+  把它覆盖为 `ShaderKey.ENTITIES_EYES_TRANS` → `ProgramId.SpiderEyes` → 光影包的
+  **`gbuffers_spidereyes`** 程序。该程序在各包里写的 gbuffer 都不完整：
+  - Complementary/Euphoria:只写 `DRAWBUFFERS:06`(albedo + emissive),并把
+    colortex6 写成 `vec4(0,0,0,1)`(光照/材质数据清零);
+  - 其余 gbuffer(法线/光照/材质)保留背景绘制留下的脏数据 → composite 打光
+    结果随背景/视角跳变 → 描边闪烁。
+- **修复**：内置兼容通道的 shader 从 `RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER`
+  换成 `RENDERTYPE_ENTITY_TRANSLUCENT_SHADER`(`worldEmissiveOutlineRenderType` 两个工厂,
+  方法名保留)。Iris 把它映射到 `ENTITIES_TRANSLUCENT` / `HAND_CUTOUT_DIFFUSE`
+  (光影包的 entities / hand 程序,写完整 gbuffer);顶点 lightmap 仍传 `FULL_BRIGHT`
+  → 全亮观感不变;原版 fsh 的 `alpha<0.1 discard` 不会裁到烘焙形状纹理
+  (默认不透明度 50 → alpha 0.2~0.5)。不改几何/形状来源,符合铁律 3.5。
+- **全自动、玩家零配置**:不新增任何配置项;`allowUnknownShaders` 仅作诊断日志字段,
+  不参与判定;`needVanillaShaderFallback()` 仍为「光影激活 → 内置通道」。
+- **已证伪/回退的思路**:恢复 Iris 强制放行 mixin 让自定义描边 shader 在光影下绘制
+  (与 `allowUnknownShaders=true` 等效) —— 2026-12-05 已实测在 Bliss 上输出进 gbuffer
+  缺材质语义被 composite 丢弃、描边消失;该次“true 后正常”的测试也是旧代码,不再采用。
+- 常驻诊断日志:光影状态变化时打一条 `shaderPackInUse` / `allowUnknownShaders` /
+  实际描边通道,报障附 latest.log 即可定位。
 
 ### 变更:轮廓包图标优先 + 预览屏 + 统一按钮主题(round 2,2026-12-06,计划经独立评审 PASS)
 
@@ -527,141 +601,3 @@
   已过 verify_selftest）。
 - 新增测试包 `tierline-pack` / `emerald-pulse-pack` / `neon-city-pack`（定义格式
   三分支：static / smoothstep 呼吸 + 厚度覆盖 / linear 快扫）。
-
----
-## v0.3.0
-
-### 修复:平台渲染期模型替换物品的手持描边错位(2026-11-08,issue #4)
-
-- 现象:Vanilla Backport 等模组的矛(注册了"渲染期模型替换"的物品)手持描边
-  形状/朝向/比例与本体完全错位,被误认为"高分辨率贴图物品描边缩放错误"。
-- 根因:Blackgear Platform 在 `ItemRenderer.render` 的 `@ModifyVariable` 里对手持
-  context 提交专用模型(如 `<material>_spear_in_hand`,32x32 贴图 + 专属 display
-  变换),而 `ItemRenderer.getModel` 的 `@ModifyVariable` 只咨询 `renderThirdPerson`
-  (矛恒 pass)→ 描边侧经 `getModel` 只拿到 GUI 平面模型(16x16),本体却渲染
-  in_hand 模型 → 描边 = GUI 剪影套手持本体。
-- 修复:新增 `outline/PlatformCompat`(反射零硬依赖,句柄静态缓存,平台缺席零成本),
-  在三个描边入口(GUI / 掉落物与展示框 / 第一与第三人称手持)镜像本体 render 期的
-  模型解析(同一注册表、同一 `renderFirstPerson`、同一 `ItemModelShaper`,幂等);
-  平台全自定义渲染(`DynamicItemRenderer`)物品跳过平面描边(宁可无描边,不画错位)。
-- 边界:注入点不变(issue #2 铁律);平台未注册的物品与未安装平台的用户行为零变化。
-
-### 修复:开启 RPG 虹灯时扁平描边每帧重烘形状纹理(2026-11-08)
-
-- 现象:开启 `enableRPGRainbow` 后,GUI/手持/掉落物中的附魔扁平物品每帧对整张
-  精灵贴图逐像素重烘一次形状纹理并注册/驱逐 GPU 纹理(虹灯色含时间分量,每帧
-  不同 → `ShapeKey` 的 color 维度每帧 miss),满背包附魔物品时开销显著。
-- 修复:虹灯路径复用资源包 cycle 动画同款"白色烘焙 + 顶点色"策略 —— 形状纹理
-  恒烘 rgb=白(缓存键恒定,命中现有 `ShapeKey`),当前虹灯色经顶点色传入
-  (shader 输出 `vertexColor×白texel` 与烘焙色数学等价,alpha 遮罩不变,铁律 3
-  语义不受影响)。虹灯开启时 `ColorResolver.resolve` 对全部描边物品恒返回虹灯色
-  (优先级仅次禁用),故在 `renderFlatOutlineShape` 按配置全局判定。
-- 附带语义:虹灯物品与动画定义物品一致,混色烘焙模式下视为纯色(混色烘焙同样
-  会按帧爆纹理,动画色再乘物体色无意义)。
-
-### 修复:光影下平面/十字模型物品描边变成实心方块(2026-11-08,实机反馈)
-
-- 现象:开启光影(Iris)且「光影像素混色」关闭时,杜鹃花等平面/十字模型原版物品的
-  描边在下部稀疏贴图区透出整块实心矩形("方形轮廓")。无光影下不可见(采样
-  `BLOCK_SHEET`,自带物品 alpha 遮罩)。
-- 根因(两层):① 这类模型全部由零厚度贴片构成,正反面法线相反、按位置聚合后为零
-  → `prepareExpand` 不外扩 → 描边 quad 与本体 quad 完全同位;② 光影 fallback 的
-  纯白分支绑定 1×1 不透明 `WHITE_TEXTURE`,形状只靠几何外扩 → 本体贴图透明处把
-  实心矩形透出来。杜鹃花贴图上部 10/16 行致密叶团遮住描边,下部 6/16 行稀疏茎干区
-  暴露,故表现为"下部方形"。
-- 修复:fallback 纯白路径改为逐 sprite 绑定"烘白形状纹理(源贴图 alpha)+ 顶点色"
-  (复用虹灯/资源包动画定义的既有机制),颜色经顶点色传入(`白texel × vertexColor`
-  = 纯描边色);几何算法不变(仍是顶点法线外扩,铁律 3)—— 实心物品贴图 alpha 恒满
-  → 输出与旧行为完全一致,仅消除"透明区被实心描边填满"的伪影,观感与无光影路径
-  对齐。盾牌/三叉戟盒模型(stone 精灵)保持纯白纹理不变。
-- 附带:两个"形状纹理不可用 → 回退纯白矩形"的静默分支补节流诊断日志
-  (10s/原因#纹理,info 级),"方形"类报障可直接从 latest.log 定位纹理与原因。
-- 已知残留:零厚度贴片模型在纯白路径下本无有效外扩环(几何退化,不外扩),本次只
-  保证"不再画错";这类物品的描边宽度仍接近 0,与无光影路径同款限制。若需要给平面
-  模型补外扩环,须专门设计面内偏移方案(不在本次范围)。
-
-
-- 现象:Hazen'N Stuff 的 GeckoLib 武器(`hazennstuff:soul_reaper` / `skyscorcher`)放在
-  展示框/基座上时,描边渲染成整块实心矩形(实机截图确认)。
-- 根因(与同日"平面/十字模型方形"是**两条独立链路**):这些武器走 `BewlrCapture` 旁路
-  捕获,捕获几何 `solid=0 / zeroThick=180`(全部零厚度贴片)。GeckoLib 零厚度 cube
-  (某轴 size=0)的盒式 UV 在零宽面上必然退化(`u0==u1` 或 `v0==v1`);零厚度路径以
-  捕获 UV 采样武器贴图 alpha 作遮罩,退化轴上的采样被拉成**均匀色带** → 整个 quad
-  不透明 → 实心矩形。
-- 修复(方案 A,铁律 6.9"宁可无描边,不画错位"):零厚度贴片路径与全平坦路径统一加
-  `isDegenerateUv()` 守卫,UV 在任一轴跨度 < `UV_DEGENERATE_EPS`(1e-4)的 quad 不发射
-  描边;武器有立体/正常 UV 的部分照常描边。
-- 诊断:现有的 `mix 节流` / `flat 节流` 日志新增 `degUV=<n>`,可直接看出每个 BEWLR
-  物品被跳过的退化贴片数量,便于后续定位同类模组。
-
-### 修复:模组盔甲描边比原版厚(2026-11-01,实机反馈)
-
-- 根因:GeckoLib/AzureLib 盔甲走顶点法线外扩,外扩量直接用了全量 offset
-  (`thickness×THICKNESS_SCALE×ARMOR_INFLATE`);原版盔甲路径是"绕部件中心放大壳
-  + 均匀自适应",有效外扩还要乘参考半对角线 `ARMOR_REF_DIAG`(0.468)—— 模组
-  盔甲的视觉环宽因此是原版的约 2.14 倍。
-- 修复:Geo 盔甲路径外扩量乘 `ARMOR_REF_DIAG` 对齐原版视觉;`ARMOR_REF_DIAG`
-  改包内可见(Geo 子模块对齐用)。法线外扩恒定即为均匀外扩语义,不依赖
-  `armorUniformExpand` 开关。
-
-### 修复:长文本编辑屏(2026-11-01,实机反馈)
-
-- 长文本配置(命名空间适配器等)二级编辑屏的 tooltip 原为单行居中绘制,过长时
-  溢出面板被裁切;改为 font.split 按面板宽度分行,最多 6 行,超出省略号截断。
-- 编辑框由单行 EditBox 升级为 MultiLineEditBox(自带纵向滚动条、无 maxLength
-  截断),长配置可纵向滚动查看与编辑。
-
-### 修复:ThreadLocal 标记异常滞留(2026-11-01)
-
-- `GuiGraphicsMixin`/`ItemInHandRendererMixin` 的 IN_GUI_RENDER / 手持标记原由
-  RETURN 注入恢复:目标方法体异常时 RETURN 不执行,标记永久滞留(开光影用户的世界
-  描边整体失效)。改用 MixinExtras `@WrapOperation` 包住本体渲染调用,finally 恢复
-  对异常路径全覆盖;HEAD 注入补空物品早退(避免空物品时标记无人恢复)。
-
-### 质量:缓存登记与节流上限(2026-11-01)
-
-- 三叉戟 mixin 的 cachedTridentRoot 改自校验(记录 EntityModelSet 归属,资源重载自动重烘);
-- SodiumCompat.MODEL_SPRITES 接入 invalidateCaches 失效链;
-- 两个节流日志表(纹理读取失败/捕获守卫)加 256 条容量兜底。
-
-### 质量:注释残留与死代码清理(2026-11-01)
-
-- OutlineRenderer:3 处孤儿 javadoc 删除(BEWLR_3D_SCALE "默认 0.3" 矛盾注释修正为
-  0.1 并归位方法、鞘翅系数历史注释、序列图旧版双 javadoc);4 个死 import;
-- armorRenderTypes 双生产方(WHITE key 共写)补审计注记;
-- GeoOutline 死 import;配置界面 CategoryButton 死参数。
-
-### 新增:关闭原版紫光保留描边(2026-11-01)
-
-- 新配置 `disableVanillaGlint`(默认 false):开启后拦截 ItemRenderer 三个 foil
-  buffer 静态中枢(getFoilBuffer/getFoilBufferDirect/getArmorFoilBuffer,覆盖物品/
-  盾牌/三叉戟/BEWLR/投掷物/鞘翅)+ HumanoidArmorLayer.renderGlint HEAD 取消
-  (盔甲紫光不经中枢)。新 mixin `ItemRendererFoilMixin`。只影响视觉,附魔逻辑不变。
-
-### 新增:稀有度自动取色(2026-11-01)
-
-- 新配置 `enchantRarityAutoColor`(默认 false)+ `rarityColors`(common,uncommon,
-  rare,epic 四色,默认沿用原版稀有度名色)。取色链:逐物品 > 逐附魔 > 稀有度 > 默认;
-  附魔稀有度按 definition().weight() 映射(<=1 史诗 / 2 稀有 / 3-4 非凡 / >=5 常见)。
-
-### 新增:描边呼吸脉动(2026-11-01)
-
-- 新配置 `pulseEffect`(默认 false)+ `pulseSpeed`(0.2-3.0)。走 OutlineAlphaBoost
-  uniform 乘法调制(0.75..1.0 正弦);硬切不透明路径输出 alpha 恒 1,天然不呼吸。
-
-### 新增:形状纹理缓存 LRU 上限(2026-11-01)
-
-- 新配置 `shapeTextureCacheLimit`(32-2048,默认 256):shapeTextures 改 accessOrder
-  LinkedHashMap,超限驱逐最久未用条目并 TextureManager.release 注销,防显存泄漏。
-
-### 新增:配置界面重排 + 颜色选择器(2026-11-01)
-
-- 4 分类 → 6 分类(通用/颜色与取色/逐物品规则/光影兼容/模组兼容/高级),实验性
-  分类删除,RPG 虹灯转正;多附魔取色移入颜色分类;
-- defaultColor 行新增色块入口 + ColorSwatchScreen 色板选择器(25 预设色网格 +
-  hex 输入 + 预览三向同步);新增整数输入行类型。
-
-### 工具:VERIFY 新增铁律 6.9 检查(2026-11-01)
-
-- 新检查「描边厚度语义一致」:thickness 与裸数字字面量相乘即 error(厚度系数必须
-  走具名常量/配置;历史事故:鞘翅独立系数 0.09)。verify_selftest 已加注入用例。

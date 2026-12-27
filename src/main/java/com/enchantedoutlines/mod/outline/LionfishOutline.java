@@ -91,6 +91,8 @@ final class LionfishOutline {
             // 顶点外扩距离(模型单位):位移固定 → 等厚贴身,端部不膨胀
             float offset = thickness * OutlineRenderer.THICKNESS_SCALE
                     * OutlineRenderer.bewlrInflatePerThickness();
+            // 世界描边写深度:后推量必须 > 法线外扩位移
+            renderer.raiseWorldDepthPush(offset + OutlineRenderer.NORMAL_EPSILON + 0.01f);
             VertexConsumer consumer = renderer.outlineBuffers
                     .getBuffer(renderer.armorOutlineRenderType(texture, color));
             pose.pushPose();
@@ -398,6 +400,7 @@ final class LionfishOutline {
             renderer.setOutlineAlphaBoost(2.0f);
             float scale = 1.0f + thickness * OutlineRenderer.THICKNESS_SCALE
                     * OutlineRenderer.bewlrInflatePerThickness();
+            raiseInflatedDepthPush(bb, scale);
             VertexConsumer consumer = renderer.outlineBuffers
                     .getBuffer(renderer.armorOutlineRenderType(texture, color));
             // ⚠️ 批次闭合铁律(2026-09-25,"头顶巨大模型"根因之一):下面反射调用的是
@@ -428,6 +431,17 @@ final class LionfishOutline {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    /**
+     * 整体放大壳的世界描边深度后推:最大位移 = (scale-1)×包围盒半对角线(像素÷16 转模型单位)。
+     */
+    private void raiseInflatedDepthPush(float[] bb, float scale) {
+        float halfDiag = 0.5f * (float) Math.sqrt(
+                (bb[3] - bb[0]) * (bb[3] - bb[0])
+                        + (bb[4] - bb[1]) * (bb[4] - bb[1])
+                        + (bb[5] - bb[2]) * (bb[5] - bb[2])) / 16.0f;
+        renderer.raiseWorldDepthPush((scale - 1.0f) * halfDiag + 0.01f);
     }
 
     /** LionfishAPI 模型 root:优先调用 {@code root()} 方法,回退 {@code root} 字段。 */

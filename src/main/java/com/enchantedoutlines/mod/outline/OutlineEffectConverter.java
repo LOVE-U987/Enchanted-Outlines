@@ -13,8 +13,9 @@ import net.minecraft.resources.ResourceLocation;
  *   <li><b>Path A(无光影)</b>:自定义 core shader {@code enchanted_outlines:outline}
  *       按 uniform 参数程序化渲染(palette 底色循环 + 星空);本类负责产出 uniform
  *       参数包 {@link #uploadGpu}。</li>
- *   <li><b>Path B(光影 / Iris 激活)</b>:世界描边走内置 {@code entity_translucent_emissive},
- *       自定义 GLSL 被 Iris 跳过 → 模组把星空<b>烘成亮度图帧纹理</b>(CPU,
+ *   <li><b>Path B(光影 / Iris 激活)</b>:世界描边走内置 {@code entity_translucent}
+ *       通道(2026-12-18 从 emissive 换成它:emissive 在 Iris 映射到 gbuffers_spidereyes,
+ *       写不完整 gbuffer → 闪烁),自定义 GLSL 被 Iris 跳过 → 模组把星空<b>烘成亮度图帧纹理</b>(CPU,
  *       {@link Starfield}),颜色由顶点色(palette 循环)流动染色;本类负责判定
  *       "这一帧该用哪张纹理" {@link #starfieldFrameFor}。</li>
  * </ul>

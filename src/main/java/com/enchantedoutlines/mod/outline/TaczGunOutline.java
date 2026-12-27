@@ -287,6 +287,12 @@ public final class TaczGunOutline {
         float cx = (minX + maxX) / 2.0f / 16.0f;
         float cy = (minY + maxY) / 2.0f / 16.0f;
         float cz = (minZ + maxZ) / 2.0f / 16.0f;
+        // 世界描边写深度:后推量必须 > 该 cube 放大壳最大位移((scale-1)×半对角线)
+        float dx = (maxX - minX) / 16.0f;
+        float dy = (maxY - minY) / 16.0f;
+        float dz = (maxZ - minZ) / 16.0f;
+        float halfDiag = 0.5f * (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+        renderer.raiseWorldDepthPush((scale - 1.0f) * halfDiag + 0.02f);
         PoseStack.Pose p = pose.last();
         original.set(p.pose());
         // T(c)·S·T(-c):绕 cube 自身中心放大(与 renderPartInflated 同构)

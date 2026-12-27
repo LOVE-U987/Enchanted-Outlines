@@ -5,6 +5,9 @@ uniform vec4 ColorModulator;
 uniform float OutlineAlphaBoost;
 uniform float OutlineCutout;
 uniform float OutlineBlend;
+// 世界描边写深度通道开关(1 = 世界描边 RenderType 写深度):透明像素必须丢弃,
+// 否则整块 quad(扁平物品的矩形面片)都会写入深度,挡住后方几何/天空合成。
+uniform float OutlineDepthWrite;
 uniform float GameTime;
 
 // 效果系统(2026-12-06,资源包 effect 声明 → uniform 参数化):
@@ -157,6 +160,12 @@ void main() {
     // 半透明混合下边缘渐变像素(alpha<1)即使 boost 后仍透出背景 → 硬切成实心。
     if (OutlineCutout > 0.5) {
         a = (a > 0.05) ? 1.0 : 0.0;
+    }
+
+    // 世界描边写深度时丢弃透明像素(GL 无 alpha test 状态,由 shader 完成):
+    // OutlineDepthWrite 仅世界描边路径置 1,GUI 路径恒 0(行为与旧版逐位一致)。
+    if (OutlineDepthWrite > 0.5 && a < 0.05) {
+        discard;
     }
 
     // 效果系统:mode=1 → 星空(颜色程序化,顶点色仅提供 alpha);

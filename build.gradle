@@ -196,3 +196,28 @@ idea {
         downloadJavadoc = true
     }
 }
+
+// ============================================================
+// VERIFY 门禁（自动）：编译/构建时自动跑 tools/verify.py
+//   compileJava -> verifyRules（rules 组，秒级）
+//   build/check -> verifyAll（全量 --no-compile）
+//   跳过：-x verifyRules / -x verifyAll
+// ============================================================
+tasks.register('verifyRules', Exec) {
+    group = 'verification'
+    description = '门禁：编译前静态铁律扫描（rules 组）'
+    workingDir = projectDir
+    commandLine 'python', 'tools/verify.py', '--no-compile', '--only', 'rules'
+}
+
+tasks.register('verifyAll', Exec) {
+    group = 'verification'
+    description = '门禁：全量静态检查（--no-compile）'
+    workingDir = projectDir
+    commandLine 'python', 'tools/verify.py', '--no-compile'
+}
+
+tasks.named('compileJava') { dependsOn tasks.named('verifyRules') }
+tasks.matching { it.name == 'build' || it.name == 'check' }.configureEach {
+    dependsOn tasks.named('verifyAll')
+}

@@ -427,6 +427,8 @@ final class GeoOutline {
         renderer.setOutlineAlphaBoost(2.0f);
         int packedColor = 0xFF000000 | (color & 0xFFFFFF);
         float offset = thickness * OutlineRenderer.THICKNESS_SCALE * inflatePerThick;
+        // 世界描边写深度:后推量必须 > 外扩壳沿法线的最大位移
+        renderer.raiseWorldDepthPush(offset + 0.01f);
         // ⚠️ Geo 物品(武器/法杖/工具)采样本体贴图 alpha 做形状 —— 这些物品几何多为
         // 2D 平面 quad(扁平化武器),纯几何描边(geoOutlineRenderType)会画成平面正方形,
         // 不遵循贴图轮廓。用 armorOutlineRenderType(本体纹理)让形状由贴图 alpha 决定:
@@ -697,6 +699,8 @@ final class GeoOutline {
         // 乘 ARMOR_REF_DIAG 对齐;法线外扩恒定即为均匀外扩语义,不依赖 ARMOR_UNIFORM_EXPAND。
         float offset = thickness * OutlineRenderer.THICKNESS_SCALE
                 * OutlineRenderer.ARMOR_INFLATE_PER_THICKNESS * OutlineRenderer.ARMOR_REF_DIAG;
+        // 世界描边写深度:后推量必须 > 外扩壳沿法线的最大位移
+        this.renderer.raiseWorldDepthPush(offset + 0.01f);
         // ⚠️ 纯采样贴图(2026-08-16):全部 cube 采样本体纹理(纹理轮廓),贴图有内容的
         // 部件描边(sigil 符号等),贴图全透明的部件(光环)无描边。
         ResourceLocation texture = azureLibArmorTexture(renderer, entity, stack);
@@ -950,6 +954,8 @@ final class GeoOutline {
         // 乘 ARMOR_REF_DIAG 对齐;法线外扩恒定即为均匀外扩语义,不依赖 ARMOR_UNIFORM_EXPAND。
         float offset = thickness * OutlineRenderer.THICKNESS_SCALE
                 * OutlineRenderer.ARMOR_INFLATE_PER_THICKNESS * OutlineRenderer.ARMOR_REF_DIAG;
+        // 世界描边写深度:后推量必须 > 外扩壳沿法线的最大位移
+        this.renderer.raiseWorldDepthPush(offset + 0.01f);
         // ⚠️ 纯采样贴图(2026-08-16):全部 cube 采样本体纹理(纹理轮廓),贴图透明部件无描边
         VertexConsumer consumer = this.renderer.outlineBuffers
                 .getBuffer(this.renderer.armorOutlineRenderType(texture, color));

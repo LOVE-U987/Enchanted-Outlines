@@ -10,10 +10,10 @@
     <suppress checks="MethodLength" files="ItemRendererMixin.java" lines="50"/>
     <suppress checks="MethodLength" files="BewlrCapture.java" lines="234"/>
     <suppress checks="MethodLength" files="BewlrCapture.java" lines="740"/>
-    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1103"/>
-    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1179"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1105"/>
+    <suppress checks="MethodLength" files="BewlrCapture.java" lines="1181"/>
     <suppress checks="MethodLength" files="GeoOutline.java" lines="206"/>
-    <suppress checks="MethodLength" files="GeoOutline.java" lines="515"/>
-    <suppress checks="MethodLength" files="GeoOutline.java" lines="902"/>
-    <suppress checks="MethodLength" files="LionfishOutline.java" lines="243"/>
+    <suppress checks="MethodLength" files="GeoOutline.java" lines="517"/>
+    <suppress checks="MethodLength" files="GeoOutline.java" lines="906"/>
+    <suppress checks="MethodLength" files="LionfishOutline.java" lines="245"/>
 </suppressions>

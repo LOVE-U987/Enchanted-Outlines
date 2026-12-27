@@ -855,6 +855,8 @@ final class BewlrCapture {
         // 展开后的本地顶点按真实 pose 矩阵重放(与 renderVertexNormalExpand 同构)
         Matrix4f poseMatrix = pose.last().pose();
         Vector3f tmp = new Vector3f(); // 复用,避免每顶点分配
+        // 世界描边写深度:v2 立体壳(法线外扩)后推量必须 > offsetLocal
+        renderer.raiseWorldDepthPush(offsetLocal + OutlineRenderer.NORMAL_EPSILON + 0.01f);
         // ① 有体积 quad:顶点法线平均外扩(原逻辑,geoOutlineRenderType 纯几何)
         if (solidQuads > 0) {
             Map<OutlineRenderer.Position, Vector3f> normals = aggregateNormals(verts);
@@ -1246,6 +1248,8 @@ final class BewlrCapture {
         float maxSpan = Math.max(maxX - minX, Math.max(maxY - minY, maxZ - minZ));
         float offset = thickness * OutlineRenderer.THICKNESS_SCALE
                 * OutlineRenderer.bewlrInflatePerThickness() * maxSpan * 0.5f;
+        // 世界描边写深度:后推量必须 > 法线外扩位移
+        renderer.raiseWorldDepthPush(offset + OutlineRenderer.NORMAL_EPSILON + 0.01f);
         for (int q = 0; q < quads; q++) {
             int b = q * 12;
             for (int v = 0; v < 4; v++) {

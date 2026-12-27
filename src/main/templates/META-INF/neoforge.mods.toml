@@ -21,16 +21,21 @@ displayName="${mod_name}" #mandatory
 #logoFile="enchanted_outlines.png" #optional
 
 # A text field displayed in the mod UI
-credits="A client-side outline renderer for enchanted items." #optional
+credits="Visual direction inspired by the Enchantment Outlines resource pack."
 
 # The authors of the mod, displayed in the mod UI (optional)
 #authors=""
 
 # The description text for the mod (multi line!) (#mandatory)
 description='''
-Enchanted Outlines — 为背包与快捷栏中带有附魔的物品渲染彩色轮廓描边。
-按附魔分色（锐利金、火焰橙……），绘制时程序化生成，对任意模组物品同样生效。
-A client-side mod that renders colored outlines around enchanted items in inventories and hotbar.
+Colors enchanted items apart. Sharpness gold, Fire Aspect orange, Mending mint.
+The outline shape is derived from the item model itself instead of baked textures,
+so modded items work without any adaptation. Covers hands, inventory, item frames,
+dropped stacks, worn armor, elytra and thrown tridents, and keeps its shape under
+Iris/Oculus shader packs. Purely client-side: no server code, no network packets.
+
+为附魔物品分色描边。形状由物品模型自身推导而非预画贴图，模组物品无需适配即可生效。
+覆盖手持、背包、展示框、掉落物、盔甲、鞘翅与三叉戟。纯客户端，无服务端代码与网络包。
 '''
 
 # Declare the mixin config so FML loads it.

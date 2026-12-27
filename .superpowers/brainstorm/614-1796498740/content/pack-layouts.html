@@ -1,0 +1,77 @@
+<style>
+  :root { --ink:#e8ecef; --muted:#84909e; --panel:#10161d; --line:#25303b; --gold:#e0a54f; --live:#72c9c4; }
+  .layouts { display:grid; gap:22px; }
+  .layout-option { border:1px solid #2b3540; border-radius:12px; overflow:hidden; background:#0b1016; cursor:pointer; }
+  .layout-option:hover { border-color:#627487; }
+  .layout-copy { padding:14px 16px; background:#111820; }
+  .layout-copy h3 { margin:0 0 5px; color:var(--ink); }
+  .layout-copy p { margin:0; color:var(--muted); line-height:1.55; }
+  .mc { padding:14px; background:#090d12; font-family:Consolas,"Microsoft YaHei",sans-serif; color:var(--ink); }
+  .mc-head { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--line); padding:0 2px 10px; margin-bottom:10px; }
+  .mc-title { font-weight:700; letter-spacing:.04em; }
+  .mc-current { color:var(--gold); font-size:12px; }
+  .section-label { color:#82909e; font-size:11px; letter-spacing:.12em; margin:8px 2px; text-transform:uppercase; }
+  .builtins { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .pack-card { position:relative; min-height:108px; border:1px solid var(--line); background:var(--panel); padding:12px; display:flex; gap:14px; align-items:center; }
+  .pack-card.selected { border-color:var(--gold); box-shadow:inset 3px 0 0 var(--gold); }
+  .preview { width:72px; height:72px; flex:0 0 72px; display:grid; place-items:center; background:repeating-conic-gradient(#141c24 0 25%,#10171e 0 50%) 50%/16px 16px; border:1px solid #273440; }
+  .sword { color:#b8ffff; font-size:37px; line-height:1; transform:rotate(-38deg); text-shadow:-3px 0 #e0a54f,0 3px #e0a54f,3px 0 #e0a54f,0 -3px #e0a54f; }
+  .rainbow { text-shadow:-3px 0 #ff6978,0 3px #ffd166,3px 0 #66e0bf,0 -3px #78a9ff; }
+  .pack-meta { min-width:0; }
+  .pack-name { color:var(--ink); font-weight:700; margin-bottom:6px; }
+  .pack-desc { color:var(--muted); font-size:11px; line-height:1.45; }
+  .live { color:var(--live); font-size:10px; margin-top:7px; letter-spacing:.08em; }
+  .status { position:absolute; right:8px; top:7px; color:var(--gold); font-size:10px; }
+  .library { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
+  .pack-row { display:flex; gap:9px; align-items:center; padding:9px; background:#10161d; border:1px solid #202a34; }
+  .pack-icon { width:30px; height:30px; flex:0 0 30px; background:linear-gradient(135deg,#36566b,#17232c); border:1px solid #354553; }
+  .pack-row small { display:block; color:var(--muted); margin-top:3px; }
+  .drop { margin-top:9px; border:1px dashed #35424e; color:#72808e; text-align:center; padding:7px; font-size:11px; }
+  .master { display:grid; grid-template-columns:42% 58%; min-height:285px; border:1px solid var(--line); }
+  .master-list { padding:8px; background:#0d1218; border-right:1px solid var(--line); }
+  .master-list .pack-row { margin-bottom:7px; }
+  .master-list .pack-row.selected { border-color:var(--gold); }
+  .detail { padding:18px; background:#10161d; }
+  .detail .preview { width:128px; height:128px; margin:10px auto 18px; }
+  .detail .sword { font-size:58px; }
+  .detail h4 { text-align:center; margin:4px; }
+  .detail p { color:var(--muted); font-size:12px; line-height:1.5; }
+  .gallery { display:grid; grid-template-columns:repeat(3,1fr); gap:9px; }
+  .gallery .pack-card { display:block; padding:9px; min-height:176px; }
+  .gallery .preview { width:100%; height:94px; margin-bottom:9px; }
+  .gallery .pack-name { font-size:12px; }
+  .gallery .pack-desc { font-size:10px; }
+  .tradeoff { display:flex; gap:12px; margin-top:8px; color:#8c99a7; font-size:12px; }
+  .tradeoff span:first-child { color:#a8c9b7; }
+  .tradeoff span:last-child { color:#c1a58e; }
+  @media (max-width:800px) { .gallery { grid-template-columns:1fr 1fr; } .builtins { grid-template-columns:1fr; } }
+</style>
+<h2>轮廓包页面：三种组织方式</h2>
+<p class="subtitle">保留深海暗色与琥珀金选中态；用青绿色标记 LIVE 实时预览。外部包继续使用 pack.png，不伪造 shader 预览。</p>
+<div class="layouts">
+  <div class="layout-option" data-choice="a" onclick="toggleSelect(this)">
+    <div class="layout-copy"><h3>A · 双区展柜（推荐）</h3><p>内置包拥有独立大展柜和实时物品；外部包收进紧凑库。最能体现“内置包不是普通图标包”，滚动结构也最简单。</p></div>
+    <div class="mc">
+      <div class="mc-head"><span class="mc-title">轮廓包 / OUTLINE LIBRARY</span><span class="mc-current">当前：内置 · 程序化轮廓</span></div>
+      <div class="section-label">内置效果 · 实时预览</div>
+      <div class="builtins">
+        <div class="pack-card selected"><span class="status">使用中</span><div class="preview"><span class="sword">◆</span></div><div class="pack-meta"><div class="pack-name">程序化轮廓</div><div class="pack-desc">贴图轮廓与几何外扩<br>跟随当前颜色与厚度</div><div class="live">● LIVE ITEM</div></div></div>
+        <div class="pack-card"><div class="preview"><span class="sword rainbow">◆</span></div><div class="pack-meta"><div class="pack-name">RPG 虹灯</div><div class="pack-desc">连续彩虹取色<br>每件物品独立相位</div><div class="live">● LIVE ITEM</div></div></div>
+      </div>
+      <div class="section-label">外部轮廓包</div>
+      <div class="library"><div class="pack-row"><div class="pack-icon"></div><div>Emerald Pulse<small>呼吸色 · 厚度覆盖</small></div></div><div class="pack-row"><div class="pack-icon"></div><div>Neon City<small>线性快扫</small></div></div></div>
+      <div class="drop">拖放 zip / 文件夹以安装 · 打开轮廓包文件夹</div>
+    </div>
+    <div class="layout-copy"><div class="tradeoff"><span>优点：内置包辨识度高，外部包浏览密度好</span><span>代价：需要分组与自适应布局</span></div></div>
+  </div>
+  <div class="layout-option" data-choice="b" onclick="toggleSelect(this)">
+    <div class="layout-copy"><h3>B · 主从工作台</h3><p>左侧选择包，右侧统一展示大预览和说明。最适合未来几十个项目，但首屏只突出一个内置包。</p></div>
+    <div class="mc"><div class="master"><div class="master-list"><div class="section-label">轮廓包</div><div class="pack-row selected"><div class="pack-icon"></div><div>程序化轮廓<small>内置 · LIVE</small></div></div><div class="pack-row"><div class="pack-icon"></div><div>RPG 虹灯<small>内置 · LIVE</small></div></div><div class="pack-row"><div class="pack-icon"></div><div>Emerald Pulse<small>外部包</small></div></div><div class="pack-row"><div class="pack-icon"></div><div>Neon City<small>外部包</small></div></div></div><div class="detail"><div class="section-label">选中效果</div><div class="preview"><span class="sword">◆</span></div><h4>内置 · 程序化轮廓</h4><p>使用实际物品渲染管线生成预览。当前颜色、厚度、不透明度和混色滑条会同步影响它。</p><div class="live" style="text-align:center">● REAL-TIME PREVIEW</div></div></div></div>
+    <div class="layout-copy"><div class="tradeoff"><span>优点：扩展性最好，大预览清楚</span><span>代价：小 GUI 宽度下需要切换单栏</span></div></div>
+  </div>
+  <div class="layout-option" data-choice="c" onclick="toggleSelect(this)">
+    <div class="layout-copy"><h3>C · 全预览画廊</h3><p>所有包统一成大卡，视觉区域优先。实现最直接，但本质上仍是现有卡片网格的放大版，外部包一多就难扫读。</p></div>
+    <div class="mc"><div class="gallery"><div class="pack-card selected"><div class="preview"><span class="sword">◆</span></div><div class="pack-name">程序化轮廓</div><div class="pack-desc">内置 · 实时物品</div></div><div class="pack-card"><div class="preview"><span class="sword rainbow">◆</span></div><div class="pack-name">RPG 虹灯</div><div class="pack-desc">内置 · 实时物品</div></div><div class="pack-card"><div class="preview"></div><div class="pack-name">Emerald Pulse</div><div class="pack-desc">外部 · pack.png</div></div></div></div>
+    <div class="layout-copy"><div class="tradeoff"><span>优点：统一、直观、改造量较小</span><span>代价：区分度与列表效率一般</span></div></div>
+  </div>
+</div>

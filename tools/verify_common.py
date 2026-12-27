@@ -69,6 +69,7 @@ REQUIRED_TOOLS = (
     "check_texture_alpha.py",
     "check_png_trns.py",
     "analyze_screenshot.py",
+    "check_outline_algorithm.py",
     "check_lint.py",
     "check_mixins.py",
     "check_kb_notes.py",

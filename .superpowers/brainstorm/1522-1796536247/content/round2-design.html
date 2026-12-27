@@ -1,0 +1,100 @@
+<style>
+  :root { --ink:#e8ecef; --muted:#84909e; --panel:#10141a; --line:#25303b; --gold:#e0a54f; --live:#72c9c4; }
+  .blocks { display:grid; gap:24px; }
+  .block { border:1px solid #2b3540; border-radius:12px; overflow:hidden; background:#0b1016; }
+  .block-copy { padding:12px 16px; background:#111820; }
+  .block-copy h3 { margin:0 0 4px; color:var(--ink); }
+  .block-copy p { margin:0; color:var(--muted); line-height:1.55; }
+  .mc { padding:14px; background:#090d12; font-family:Consolas,"Microsoft YaHei",sans-serif; color:var(--ink); }
+  .mc-head { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--line); padding:0 2px 10px; margin-bottom:10px; }
+  .mc-title { font-weight:700; letter-spacing:.04em; }
+  .mc-current { color:var(--gold); font-size:12px; }
+  .builtins { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .bcard { position:relative; display:flex; gap:12px; padding:12px; border:1px solid var(--line); background:var(--panel); min-height:88px; }
+  .bcard.selected { border-color:var(--gold); box-shadow:inset 3px 0 0 var(--gold); }
+  .bicon { width:60px; height:60px; flex:0 0 60px; background:linear-gradient(135deg,#243242,#101820); border:1px solid #354553; display:grid; place-items:center; }
+  .ring { width:38px; height:38px; border-radius:50%; border:5px solid #e5c565; background:repeating-conic-gradient(#3a2b26 0 25%,#241b18 0 50%) 50%/10px 10px; }
+  .bmeta { min-width:0; flex:1; }
+  .bname { color:var(--ink); font-weight:700; margin-bottom:5px; }
+  .bdesc { color:var(--muted); font-size:11px; line-height:1.4; }
+  .rowbtns { position:absolute; right:9px; top:8px; display:flex; gap:6px; }
+  .tbtn { font-size:11px; padding:3px 9px; border:1px solid #35424e; color:#9aa7b4; background:#0d1218; }
+  .tbtn.gold { border-color:var(--gold); color:var(--gold); }
+  .tbtn:hover { border-color:var(--gold); color:var(--gold); }
+  .ext { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-top:9px; }
+  .erow { display:flex; gap:9px; align-items:center; padding:7px 9px; border:1px solid #202a34; background:#10161d; }
+  .eicon { width:34px; height:34px; flex:0 0 34px; background:linear-gradient(135deg,#36566b,#17232c); border:1px solid #354553; }
+  .erow .nm { font-size:12px; } .erow small { display:block; color:var(--muted); margin-top:3px; }
+  .erow .tbtn { margin-left:auto; }
+  .foot { display:flex; gap:8px; margin-top:11px; justify-content:center; }
+  .mbtn { font-size:12px; padding:5px 16px; border:1px solid #35424e; color:#9aa7b4; background:#10141a; }
+  .mbtn.primary { border-color:var(--gold); color:var(--gold); }
+  /* preview screen */
+  .pv { display:grid; grid-template-columns:200px 1fr; gap:12px; }
+  .stage { height:238px; border:1px solid #273440; background:repeating-conic-gradient(#121a22 0 25%,#0e151c 0 50%) 50%/18px 18px; display:grid; place-items:center; position:relative; }
+  .sword3d { font-size:88px; color:#7fe3e0; transform:rotate(-38deg); text-shadow:-5px 0 #e0a54f,0 5px #e0a54f,5px 0 #e0a54f,0 -5px #e0a54f; }
+  .stand { font-size:120px; color:#5d6b78; }
+  .armorlayer { color:#7fe3e0; text-shadow:-4px 0 #e0a54f,0 4px #e0a54f,4px 0 #e0a54f,0 -4px #e0a54f; }
+  .livetag { position:absolute; left:8px; bottom:6px; color:var(--live); font-size:10px; letter-spacing:.08em; }
+  .chips { display:grid; grid-template-columns:1fr 1fr; gap:6px; align-content:start; }
+  .sec { color:#82909e; font-size:10px; letter-spacing:.12em; margin:2px 0 4px; text-transform:uppercase; }
+  .chip { font-size:11px; padding:6px 8px; border:1px solid #202a34; background:#10161d; color:#9aa7b4; }
+  .chip.on { border-color:var(--gold); color:var(--gold); }
+  .pvhint { margin-top:9px; color:#72808e; font-size:11px; line-height:1.5; border-top:1px dashed #2a3540; padding-top:8px; }
+  .btntheme { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .swatch { font-size:12px; padding:6px 18px; border:1px solid #35424e; background:#10141a; color:#9aa7b4; }
+  .swatch.hov { border-color:var(--gold); color:var(--gold); }
+  .swatch.prim { border-color:var(--gold); color:var(--gold); background:#1a1a14; }
+  .swatch.dis { color:#57606b; border-color:#1f262e; }
+  .opt-tag { display:inline-block; font-size:10px; padding:2px 8px; border-radius:8px; margin-right:6px; }
+  .rec { background:#14301f; color:#7fd6a4; border:1px solid #2c5c40; }
+  .alt { background:#2b2416; color:#d6b97f; border:1px solid #5c4c2c; }
+</style>
+<h2>第二轮:图标优先 · 预览屏 · 统一按钮 · 动效</h2>
+<p class="subtitle">内置卡退居图标展示,实时预览移入独立预览屏;按钮全部统一为深海+琥珀金主题。可点击选择方案。</p>
+<div class="blocks">
+  <div class="block">
+    <div class="block-copy"><h3>① 轮廓包界面 · 图标优先 + 预览按钮</h3><p>内置大卡与外部行都以<b>包图标</b>为主视觉(内置 = JAR 资源图标,可被资源包覆盖;外部 = pack.png);每张卡/行右上角加「预览」小按钮,点击进预览屏。</p></div>
+    <div class="mc">
+      <div class="mc-head"><span class="mc-title">轮廓包 / OUTLINE LIBRARY</span><span class="mc-current">当前:内置 · 程序化轮廓</span></div>
+      <div class="builtins">
+        <div class="bcard selected"><div class="rowbtns"><span class="tbtn gold">预览</span></div><div class="bicon"><div class="ring"></div></div><div class="bmeta"><div class="bname">程序化轮廓</div><div class="bdesc">贴图轮廓与几何外扩<br>内置算法 · 默认</div></div></div>
+        <div class="bcard"><div class="rowbtns"><span class="tbtn">预览</span></div><div class="bicon" style="background:conic-gradient(#ff6978,#ffd166,#66e0bf,#78a9ff,#ff6978); border:1px solid #354553; display:grid; place-items:center;"><div style="width:34px;height:34px;border-radius:50%;background:#181c22;"></div></div><div class="bmeta"><div class="bname">RPG 虹灯</div><div class="bdesc">连续彩虹取色<br>内置算法</div></div></div>
+      </div>
+      <div class="ext">
+        <div class="erow"><div class="eicon"></div><div><span class="nm">Emerald Pulse</span><small>呼吸色 · 厚度覆盖</small></div><span class="tbtn">预览</span></div>
+        <div class="erow"><div class="eicon"></div><div><span class="nm">Neon City</span><small>线性快扫</small></div><span class="tbtn">预览</span></div>
+      </div>
+      <div class="foot"><span class="mbtn">打开轮廓包文件夹…</span><span class="mbtn">取消</span><span class="mbtn">应用</span><span class="mbtn primary">完成</span></div>
+    </div>
+  </div>
+  <div class="block" data-choice="armor-icons" onclick="toggleSelect(this)">
+    <div class="block-copy"><h3>② 预览屏 · 盔甲形态二选一</h3><p>进入方式:点卡/行上的「预览」。左侧大预览台(LIVE),右侧物品选择。<span class="opt-tag alt">方案 A · 轻量(点击选择此项)</span>盔甲也用<b>物品图标</b>渲染(全平面路径,实现最稳)。</p></div>
+    <div class="mc"><div class="pv">
+      <div class="stage"><span class="sword3d">◆</span><span class="livetag">● LIVE</span></div>
+      <div class="chips">
+        <div class="sec">平面物品</div>
+        <div class="chip on">钻石剑</div><div class="chip">弓</div><div class="chip">附魔书</div><div class="chip">经验瓶</div>
+        <div class="sec">盔甲</div>
+        <div class="chip">钻石头盔</div><div class="chip">胸甲</div><div class="chip">护腿</div><div class="chip">靴子</div>
+      </div>
+    </div><div class="pvhint">预览 = 当前工作选择的包;选中外部包时用其物品颜色定义,未选中的外部包显示默认色(界面注明)。滑条(厚度/不透明度/混色)实时作用于预览。</div></div>
+  </div>
+  <div class="block" data-choice="armor-stand" onclick="toggleSelect(this)">
+    <div class="block-copy"><h3>② 预览屏 · 盔甲形态二选一</h3><p><span class="opt-tag rec">方案 B · 沉浸(推荐,点击选择此项)</span>选盔甲时渲染<b>盔甲架 3D 实体</b>(附魔下界合金件),走真实 HumanoidArmorLayer 描边链路;平面物品仍为放大图标。需接 3 处取色点预览覆盖(一行/处)。</p></div>
+    <div class="mc"><div class="pv">
+      <div class="stage"><span class="stand">⛹</span><span class="armorlayer" style="position:absolute; font-size:64px; top:52px;">🛡</span><span class="livetag">● LIVE · 盔甲架</span></div>
+      <div class="chips">
+        <div class="sec">平面物品</div>
+        <div class="chip">钻石剑</div><div class="chip on">弓</div><div class="chip">附魔书</div><div class="chip">经验瓶</div>
+        <div class="sec">盔甲(3D 盔甲架)</div>
+        <div class="chip on">钻石头盔</div><div class="chip">胸甲</div><div class="chip">护腿</div><div class="chip">靴子</div>
+      </div>
+    </div><div class="pvhint">盔甲架穿当前选择盔甲件(真实附魔数据组件),旋转跟随鼠标(复用原版 InventoryScreen 实体渲染);描边与游戏内穿戴 100% 同链路。</div></div>
+  </div>
+  <div class="block">
+    <div class="block-copy"><h3>③ 统一按钮主题(全界面)</h3><p>新增 ThemedButton 替换所有原版灰按钮:常规(暗底灰字)→ 悬停琥珀金;主操作(应用/完成)金边金字;禁用降灰。覆盖两个界面 + 二级屏(长文本/色板)。</p></div>
+    <div class="mc"><div class="btntheme"><span class="swatch">常规</span><span class="swatch hov">悬停</span><span class="swatch prim">应用</span><span class="swatch prim">完成</span><span class="swatch dis">禁用</span></div>
+    <div class="pvhint">细节动效:分类切换内容逐行错峰淡入(40ms 步进);列表滚动加惯性(速度衰减);滑条拖块悬停放大 1px。全部克制,不引入渐变光晕。</div></div>
+  </div>
+</div>

@@ -99,8 +99,38 @@ python tools\analyze_screenshot.py 截图.png --region 800,400,200,200 --color 5
 统计与目标描边色相近的像素，算**包围盒填充率**：实心块 ≈ 100%，线状轮廓明显偏低
 （判定阈值 0.75 / 0.25）。`--expect outline|solid|partial` 可作回归断言（不符退出码 1）。
 
-⚠️ 这是**辅助**手段，不替代实机观察：细长物体（剑/长枪）在小图上的填充率可能偏高，
+⚠️ 这是**辅助**手段,不替代实机观察:细长物体(剑/长枪)在小图上的填充率可能偏高,
 可疑时配合 `--region` 聚焦目标物体后再判断。
+
+### `check_outline_algorithm.py` —— 离线轮廓算法检查（非 jar 环境 · AI 可读）
+
+不启动游戏、不构建 jar，只靠源码 + PNG 贴图检查三件事：
+
+```bat
+python tools\check_outline_algorithm.py                       :: 源码不变量 + 路径矩阵 + 内置合成用例
+python tools\check_outline_algorithm.py -t sword.png          :: 再加一张贴图的离线模拟（单张默认带 ASCII 网格）
+python tools\check_outline_algorithm.py -t 贴图目录 --ascii --mix 100 --thickness 1
+python tools\check_outline_algorithm.py -t sword.png --json --out outline.json
+```
+
+1. **算法不变量**：从 `OutlineRenderer.java` 骨架文本校验厚度位移、4 对角平移、
+   形状烘焙（computeEdgeField / mixHue / ABGR 打包）、色相上限 0.70、
+   `BINARY_ALPHA_MIN=32`、曝光压暗、单一烘焙来源等（改坏即 error）。
+2. **渲染路径支持矩阵**：静态扫描 mixin / 派发链，列出 GUI 扁平/3D/BEWLR、手持、
+   掉落物/展示框、盔甲（原版/GeckoLib/AzureLib）、鞘翅、投掷三叉戟、盾牌/三叉戟/
+   望远镜近似模型、捕获/Lionfish/静态模型/Geo、TaCZ 走查、Sodium 动画纹理兼容是否
+   有描边入口；同时校验路径依赖的 mixin 已注册，并列出已知跳过条件（未附魔/禁用/
+   厚度≤0/shader 未加载/平台全自绘/捕获守卫等）。
+3. **贴图离线模拟**：纯 Python 复刻 `computeEdgeField → bakeShapeTexture → 4 对角平移`，
+   输出 **AI 可读**的轮廓数据（`ascii.body` / `ascii.composite` / `ascii.color_map`）、
+   指标（贴合距离、边界覆盖率、填充率、孤立碎片、孔洞）与检查结论
+   （shape-hugs / shape-not-solid / shape-connected / color-pure / color-mix /
+   alpha-formula）。
+
+选项：`--color RRGGBB`（默认读 Config.defaultColor）、`--thickness`、`--mix 0..100`、
+`--opacity 10..100`、`--binary`（展示框硬切）、`--reduce`（曝光压暗）、
+`--ascii-size N`（网格降采样上限）、`--skip-source|--skip-paths|--skip-selftest`。
+退出码：0 通过 · 1 存在 error · 2 环境问题。
 
 ## 文件结构
 
@@ -113,6 +143,7 @@ python tools\analyze_screenshot.py 截图.png --region 800,400,200,200 --color 5
 | `check_texture_alpha.py` | alpha 组成统计 |
 | `check_png_trns.py` | tRNS 专项 + 批量审计 |
 | `analyze_screenshot.py` | 截图描边密度判定 |
+| `check_outline_algorithm.py` | 离线轮廓算法检查（源码不变量 + 路径矩阵 + 贴图模拟） |
 
 ### 实现要点（改检查逻辑前先读）
 

@@ -4,11 +4,14 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 
 import com.enchantedoutlines.mod.EnchantedOutlines;
@@ -400,6 +403,14 @@ public final class OutlineRenderer {
     private volatile Uniform outlineCutoutUniform;
 
     /**
+     * 描边着色器"写深度通道"开关 Uniform 引用(OutlineDepthWrite,2026-12-19)。
+     * 世界描边 RenderType 开启深度写入后,自定义 shader 需丢弃透明像素(a&lt;0.05)
+     * 才能避免整块 quad 写入深度;旧资源包覆盖的 outline.fsh 未声明时 getUniform
+     * 返回 null → 世界描边 RT 退回不写深度(旧行为)。
+     */
+    private volatile Uniform outlineDepthWriteUniform;
+
+    /**
      * 描边着色器的"混色来源" Uniform 引用(缓存,避免每帧每格重复字符串查找)。
      * 扁平"形状纹理"路径与盔甲混色路径需在顶点色之外混入贴图 RGB,
      * 而 3D 几何壳路径颜色全在顶点色里 —— 用该 uniform 区分(见 fsh)。
@@ -419,6 +430,7 @@ public final class OutlineRenderer {
     private volatile Uniform previewAlphaBoostUniform;
     private volatile Uniform previewCutoutUniform;
     private volatile Uniform previewBlendUniform;
+    private volatile Uniform previewDepthWriteUniform;
 
     /**
      * 描边专用缓冲源。独立于 GuiGraphics.bufferSource(),渲染完立即 endBatch →
@@ -426,7 +438,27 @@ public final class OutlineRenderer {
      */
     final MultiBufferSource.BufferSource outlineBuffers;
 
+    /**
+     * 世界描边"写深度" RenderType 集合(identity set,2026-12-19)。
+     * 这些 RenderType 的顶点经 {@link DepthPushConsumer} 沿相机视线后推
+     * {@link #worldDepthPush},写入的深度略晚于描边壳 → 描边先画、本体后画仍能
+     * 遮住中心;而之后绘制的几何(展示框背板、半透明水面、云/天空合成)不再盖住描边。
+     * 随 {@link #invalidateCaches()} 清空(资源重载后按需重建重新登记)。
+     */
+    private final Set<RenderType> worldDepthWriteTypes =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** 世界描边默认相机视线后推量(模型单位/方块):平面内偏移不改变深度,只需越过浮点舍入。 */
+    static final float DEFAULT_WORLD_DEPTH_PUSH = 0.02f;
+
+    /** 本次世界描边绘制的相机视线后推量(渲染线程;各绘制入口经 setOutlineAlphaBoost 重置)。 */
+    private float worldDepthPush = DEFAULT_WORLD_DEPTH_PUSH;
+
     private RenderType handOutlineRenderType;
+    /** 世界版 3D 手持描边 RenderType(自定义 shader,写深度 + 视线后推;GUI 用 COLOR_WRITE 原版)。 */
+    private RenderType worldHandOutlineRenderType;
+    /** 世界版 3D 纯色手持描边 RenderType(动画色物品,写深度 + 视线后推)。 */
+    private RenderType worldHandOutlinePureRenderType;
     /** 光影兼容世界渲染 RenderType 缓存(内置 emissive shader,按纹理区分:BLOCK_SHEET 与白色/独立纹理)。 */
     private final Map<ResourceLocation, RenderType> worldOutlineRenderTypes = new HashMap<>();
     private BakedModel shieldModel;
@@ -447,6 +479,18 @@ public final class OutlineRenderer {
 
     /** GUI/手持扁平描边的"形状纹理"RenderType 缓存(按纹理 location)。 */
     private final Map<ResourceLocation, RenderType> guiShapeRenderTypes = new HashMap<>();
+
+    /** 世界版扁平描边形状纹理 RenderType 缓存(自定义 shader,写深度 + 视线后推)。 */
+    private final Map<ResourceLocation, RenderType> worldShapeRenderTypes = new HashMap<>();
+
+    /** GUI(preview 盔甲架)专用盔甲描边 RenderType 缓存(COLOR_WRITE,不写深度)。 */
+    private final Map<ResourceLocation, RenderType> armorGuiRenderTypes = new HashMap<>();
+
+    /** 世界版 Geo 纯几何描边 RenderType 缓存(写深度 + 视线后推)。 */
+    private final Map<ResourceLocation, RenderType> geoRenderTypes = new HashMap<>();
+
+    /** GUI 版 Geo 纯几何描边 RenderType 缓存(COLOR_WRITE)。 */
+    private final Map<ResourceLocation, RenderType> geoGuiRenderTypes = new HashMap<>();
 
     /**
      * "描边色形状纹理"缓存:扁平物品在光影兼容下关闭混色时,为每个 (物品贴图, 描边色)
@@ -498,7 +542,7 @@ public final class OutlineRenderer {
      * 最多 11 档/键,防逐 1% 爆纹理;超限由 LRU(shapeTextureCacheLimit)驱逐。
      */
     private record ShapeKey(ResourceLocation spriteName, int color, boolean reduceExposure, int mixStrengthQ,
-                            int frame, boolean binaryAlpha, int opacityQ, int starfieldFrame, int dilate) {
+                            int frame, boolean binaryAlpha, int opacityQ, int starfieldFrame, int upscale) {
     }
 
     /**
@@ -596,30 +640,25 @@ public final class OutlineRenderer {
             ResourceLocation.fromNamespaceAndPath("enchanted_outlines", "textures/white.png");
 
     /**
-     * 世界渲染是否需走<b>内置 shader 兼容路径</b>的判断逻辑。
+     * 世界渲染是否需走<b>内置兼容通道</b>的判断逻辑(2026-12-18 定稿)。
      * <p>
-     * <b>2026-12-07 修订(手持描边光影下时隐时现的根因)</b>:原判定为
-     * {@code isShaderPackInUse() && !isUnknownShadersAllowed()},即"Iris 允许未知
-     * shader 时继续用自定义 core shader"。实机证明该分支在 Photon 等 deferred
-     * 光影下<b>必然闪烁</b>:
-     * <ul>
-     *   <li>Iris 对未知 shader 不跳过时,{@code MixinShaderInstance.onTail} 会把渲染
-     *       目标绑回 Iris 的 gbuffer framebuffer({@code bindDefault()});</li>
-     *   <li>而 {@code outline.fsh} 只有<b>一个</b>输出(location 0)→ 只写
-     *       colortex0,colortex1..N(法线/光照/材质 ID)保留上一次地形/实体绘制的
-     *       <b>脏数据</b>;</li>
-     *   <li>光影包 composite 读这些脏数据算光照 → 描边像素结果随视角/背景跳变,
-     *       表现为"时隐时现闪烁"(第一/第三人称均如此,不开光影正常)。</li>
-     * </ul>
-     * 因此:光影激活时<b>恒走内置 emissive 通道</b>(vanilla
-     * {@code entity_translucent_emissive} 被 Iris 替换为 gbuffer 程序,写完整
-     * gbuffer),不再参考 {@code allowUnknownShaders} —— 该开关在 Iris 侧
-     * ({@code config/iris.properties}),模组配置无法覆盖,正是"所有配置项都修不好"
-     * 的原因。
+     * <b>光影激活 → 走内置兼容通道</b>:Iris 默认跳过未知 core shader
+     * ({@code iris$shouldSkipThis}),本模组自定义描边 shader 在光影下无法直接绘制
+     * (2026-12-05 实测:即使放行(allowUnknownShaders=true),输出进 gbuffer 缺材质
+     * 语义,composite 会丢弃),所以世界/手持描边改用内置 {@code entity_translucent}
+     * 通道(见 {@link #worldEmissiveOutlineRenderType(ResourceLocation)})。
      * <p>
-     * <b>无开关、全自动</b>(2026-12-13 用户决策):旧实验开关 {@code irisShaderCompat}
-     * 已删除 —— 它在光影下开启必闪,而且当时不在配置界面里,玩家无处关闭。现在
-     * 判定只看 Iris 是否真的在用光影包,玩家零配置。
+     * <b>2026-12-18 根因修复(手持描边光影下时隐时现闪烁)</b>:此前内置通道用的是
+     * {@code entity_translucent_emissive}。反编译 Iris 1.8.14 + 光影包源码证实:
+     * Iris 把 {@code getRendertypeEntityTranslucentEmissiveShader} 覆盖为
+     * {@code ShaderKey.ENTITIES_EYES_TRANS} → 光影包的 <b>gbuffers_spidereyes</b>
+     * 程序。该程序在 Complementary/Euphoria 只写 {@code DRAWBUFFERS:06}(albedo +
+     * emissive),并把 colortex6 写成 {@code vec4(0,0,0,1)}(光照/材质数据清零)——
+     * 其余 gbuffer(法线/光照/材质)保留背景绘制留下的脏数据 → composite 打光结果
+     * 随背景/视角跳变 → 手持描边「时隐时现」(观感像两层:一层闪一层稳)。
+     * 改用 {@code entity_translucent} 后 Iris 映射到光影包的 entities / hand 程序
+     * (ENTITIES_TRANSLUCENT / HAND_CUTOUT_DIFFUSE,写完整 gbuffer;顶点 lightmap
+     * 传 FULL_BRIGHT → 全亮)。
      * <p>
      * GUI 渲染不经光影,始终用自定义 shader。
      * <p>
@@ -671,8 +710,8 @@ public final class OutlineRenderer {
         // Iris 光影包切换不频繁,500ms 刷新一次即可;切换后最多延迟半秒生效。
         long now = System.currentTimeMillis();
         if (now - lastShaderStateCheck >= SHADER_STATE_REFRESH_MS) {
-            // 光影激活 → 恒 fallback 到内置 emissive 通道(2026-12-07)。
-            // allowUnknownShaders 只作为诊断信息记录,不再参与判定。
+            // 光影激活 → 走内置兼容通道(entity_translucent,见上方 javadoc 的
+            // 2026-12-18 根因说明)。allowUnknownShaders 仅作诊断记录,不参与判定。
             boolean inUse = isShaderPackInUse();
             boolean allowUnknown = isUnknownShadersAllowed();
             cachedNeedVanillaShaderFallback = inUse;
@@ -705,7 +744,7 @@ public final class OutlineRenderer {
         lastLoggedShaderState = state;
         EnchantedOutlines.LOGGER.info(
                 "[Enchanted Outlines] 光影状态: shaderPackInUse={} allowUnknownShaders={} → 世界/手持描边走{}",
-                inUse, allowUnknown, inUse ? "内置 emissive 兼容通道" : "自定义描边着色器");
+                inUse, allowUnknown, inUse ? "内置 entity_translucent 兼容通道" : "自定义描边着色器");
     }
 
     /** 反射缓存的 IrisApi 单例(无 Iris 时为 null)。 */
@@ -814,7 +853,122 @@ public final class OutlineRenderer {
     }
 
     private OutlineRenderer() {
-        this.outlineBuffers = MultiBufferSource.immediate(new ByteBufferBuilder(262144));
+        this.outlineBuffers = new OutlineBufferSource(this, new ByteBufferBuilder(262144));
+    }
+
+    /**
+     * 世界描边深度后推顶点代理:位置 p 以相机为原点缩放到 {@code p × (1 + push/|p|)}。
+     * <p>
+     * 透视投影下同一条相机射线上的点屏幕坐标不变、仅视距增加 push → 描边颜色与形状
+     * 完全不变,只把写入的深度推后一点。这样:
+     * <ul>
+     *   <li>描边先画、本体后画:本体深度比推后的描边深度更近 → 仍能通过 LEQUAL 盖住中心,
+     *       3D 描边壳的位移由各发射器 {@link #raiseWorldDepthPush} 抬高后推量盖过;</li>
+     *   <li>之后绘制的几何(展示框背板、半透明水面、Iris 云/天空合成)比推后的描边深 →
+     *       不再盖住描边(修复展示框背板背景透明、云朵/水面盖描边)。
+     * </ul>
+     */
+    private static final class DepthPushConsumer implements VertexConsumer {
+        private final VertexConsumer delegate;
+        private final OutlineRenderer owner;
+
+        DepthPushConsumer(VertexConsumer delegate, OutlineRenderer owner) {
+            this.delegate = delegate;
+            this.owner = owner;
+        }
+
+        /**
+         * 相机视线后推缩放系数。世界渲染的顶点坐标是相机相对坐标(相机在原点)。
+         * 原点附近(len≈0)跳过缩放防除零。
+         */
+        private float pushScale(float x, float y, float z) {
+            float push = this.owner.worldDepthPush;
+            float len2 = x * x + y * y + z * z;
+            if (push <= 0f || len2 < 1e-6f) {
+                return 1.0f;
+            }
+            return 1.0f + push / (float) Math.sqrt(len2);
+        }
+
+        @Override
+        public VertexConsumer addVertex(float x, float y, float z) {
+            float s = pushScale(x, y, z);
+            this.delegate.addVertex(x * s, y * s, z * s);
+            return this;
+        }
+
+        @Override
+        public void addVertex(float x, float y, float z, int color, float u, float v,
+                              int packedOverlay, int packedLight,
+                              float normalX, float normalY, float normalZ) {
+            float s = pushScale(x, y, z);
+            this.delegate.addVertex(x * s, y * s, z * s, color, u, v,
+                    packedOverlay, packedLight, normalX, normalY, normalZ);
+        }
+
+        @Override
+        public VertexConsumer setColor(int red, int green, int blue, int alpha) {
+            this.delegate.setColor(red, green, blue, alpha);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv(float u, float v) {
+            this.delegate.setUv(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv1(int u, int v) {
+            this.delegate.setUv1(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv2(int u, int v) {
+            this.delegate.setUv2(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setNormal(float normalX, float normalY, float normalZ) {
+            this.delegate.setNormal(normalX, normalY, normalZ);
+            return this;
+        }
+    }
+
+    /**
+     * 描边专用 BufferSource:对 {@link #worldDepthWriteTypes} 中的世界描边 RenderType
+     * 返回 {@link DepthPushConsumer}(顶点沿相机视线后推后写深度),其余 RenderType
+     * (GUI / 不写深度的回退路径)原样返回。
+     */
+    private static final class OutlineBufferSource extends MultiBufferSource.BufferSource {
+        private final OutlineRenderer owner;
+
+        OutlineBufferSource(OutlineRenderer owner, ByteBufferBuilder shared) {
+            super(shared, new LinkedHashMap<>());
+            this.owner = owner;
+        }
+
+        @Override
+        public VertexConsumer getBuffer(RenderType type) {
+            VertexConsumer base = super.getBuffer(type);
+            return this.owner.worldDepthWriteTypes.contains(type)
+                    ? new DepthPushConsumer(base, this.owner) : base;
+        }
+    }
+
+    /**
+     * 抬高本次世界描边绘制的相机视线后推量(只增不减;每次绘制入口 setOutlineAlphaBoost
+     * 重置为 {@link #DEFAULT_WORLD_DEPTH_PUSH})。外扩壳朝相机的最大位移由各发射器传入:
+     * 必须大于该位移,否则本体后画时会被描边写入的深度挡住。
+     *
+     * @param blocks 后推量(模型单位/方块)
+     */
+    void raiseWorldDepthPush(float blocks) {
+        if (blocks > this.worldDepthPush) {
+            this.worldDepthPush = blocks;
+        }
     }
 
     /** 着色器加载回调入口(供 EnchantedOutlinesClient 调用)。 */
@@ -825,6 +979,7 @@ public final class OutlineRenderer {
         this.outlineAlphaBoostUniform = shader != null ? shader.getUniform("OutlineAlphaBoost") : null;
         this.outlineCutoutUniform = shader != null ? shader.getUniform("OutlineCutout") : null;
         this.outlineBlendUniform = shader != null ? shader.getUniform("OutlineBlend") : null;
+        this.outlineDepthWriteUniform = shader != null ? shader.getUniform("OutlineDepthWrite") : null;
         // 效果系统 uniform(旧覆盖包 shader 未声明时 getUniform 返回 null → 跳过)
         this.effectModeUniform = shader != null ? shader.getUniform("EffectMode") : null;
         for (int i = 0; i < 4; i++) {
@@ -861,6 +1016,7 @@ public final class OutlineRenderer {
             this.previewAlphaBoostUniform = shader.getUniform("OutlineAlphaBoost");
             this.previewCutoutUniform = shader.getUniform("OutlineCutout");
             this.previewBlendUniform = shader.getUniform("OutlineBlend");
+            this.previewDepthWriteUniform = shader.getUniform("OutlineDepthWrite");
             EnchantedOutlines.LOGGER.info("[OutlineRenderer] 预览着色器已热加载: {}", PREVIEW_SHADER_NAME);
         } catch (Exception e) {
             EnchantedOutlines.LOGGER.warn("[OutlineRenderer] 预览着色器热加载失败, 回退活跃着色器: {}", e.getMessage());
@@ -881,6 +1037,7 @@ public final class OutlineRenderer {
         this.previewAlphaBoostUniform = null;
         this.previewCutoutUniform = null;
         this.previewBlendUniform = null;
+        this.previewDepthWriteUniform = null;
     }
 
     /** 预览着色器槽位是否已热装(渲染期间活跃)。 */
@@ -917,8 +1074,15 @@ public final class OutlineRenderer {
         this.lumaCache.clear();
         this.worldOutlineRenderTypes.clear();
         this.armorRenderTypes.clear();
+        this.armorGuiRenderTypes.clear();
+        this.geoRenderTypes.clear();
+        this.geoGuiRenderTypes.clear();
         this.guiShapeRenderTypes.clear();
+        this.worldShapeRenderTypes.clear();
+        this.worldDepthWriteTypes.clear();
         this.handOutlineRenderType = null;
+        this.worldHandOutlineRenderType = null;
+        this.worldHandOutlinePureRenderType = null;
         this.handOutlinePureRenderType = null;
         this.shieldModel = null;
         this.shieldTransforms = null;
@@ -974,6 +1138,9 @@ public final class OutlineRenderer {
         // 各渲染路径默认半透明 → 重置 cutout;需要不透明的路径(物品展示框)在 boost
         // 之后再用 setOutlineCutout(true) 覆盖(见 renderHandOutline 6 参重载)。
         setOutlineCutout(false);
+        // 世界描边默认写深度(顶点由 DepthPushConsumer 沿相机视线后推);GUI 不写深度。
+        this.worldDepthPush = DEFAULT_WORLD_DEPTH_PUSH;
+        setOutlineDepthWrite(!isInGuiRender());
         // 默认不混入贴图 RGB:3D 几何壳颜色全在顶点色里;扁平形状纹理/盔甲混色路径
         // 在各自绘制前用 setOutlineBlend(1) 覆盖。
         setOutlineBlend(0.0f);
@@ -1026,6 +1193,29 @@ public final class OutlineRenderer {
         long period = (long) (3200.0 / speed);
         double phase = (System.currentTimeMillis() % period) / (double) period * 2.0 * Math.PI;
         return boost * (0.875f + 0.125f * (float) Math.sin(phase));
+    }
+
+    /**
+     * 设置描边着色器是否进入"写深度通道"(OutlineDepthWrite uniform,2026-12-19)。
+     * <p>
+     * 世界描边 RenderType 开启了深度写入,而自定义 shader 无法用 GL alpha test →
+     * fsh 在该开关为 1 时丢弃 a&lt;0.05 的透明像素(否则扁平物品整块矩形 quad 都会
+     * 写深度,挡住背景几何/光影天空合成)。GUI 路径恒为 0,行为与旧版逐位一致。
+     * 旧轮廓包覆盖的 outline.fsh 未声明该 uniform 时 getUniform 返回 null → 无效果。
+     *
+     * @param depthWrite true = 世界描边写深度通道
+     */
+    private void setOutlineDepthWrite(boolean depthWrite) {
+        Uniform uniform = this.outlineDepthWriteUniform;
+        if (uniform != null) {
+            uniform.set(depthWrite ? 1.0f : 0.0f);
+        }
+        if (this.previewShader != null) {
+            Uniform builtin = this.previewDepthWriteUniform;
+            if (builtin != null) {
+                builtin.set(depthWrite ? 1.0f : 0.0f);
+            }
+        }
     }
 
     /**
@@ -1355,6 +1545,8 @@ public final class OutlineRenderer {
                                           int packedColor, float offset, int[] quadIndices) {
         Matrix4f poseMatrix = pose.last().pose();
         Vector3f tmp = new Vector3f(); // 复用,避免每顶点分配
+        // 深度后推量必须 > 外扩壳朝相机的最大位移(本方法沿法线外移 offset)
+        raiseWorldDepthPush(offset + NORMAL_EPSILON + 0.01f);
         // ε 推挤(见 NORMAL_EPSILON):正常外扩之外额外沿法线推 1e-4,描边面与本体
         // 表面永不共面(防 z-fighting 边界情况)
         float off = offset + NORMAL_EPSILON;
@@ -1467,7 +1659,7 @@ public final class OutlineRenderer {
         } else {
             // 动画色物品(虹灯/资源包 cycle):纯色渲染,不采 BLOCK_SHEET
             // (2026-12-05:与扁平路径 animated 语义对齐,修"虹灯×物品贴图过度渗透")
-            renderType = animated ? handOutlinePureRenderType() : handOutlineRenderType();
+            renderType = animated ? worldHandOutlinePureRenderType() : worldHandOutlineRenderType();
         }
         VertexConsumer consumer = outlineBuffers.getBuffer(renderType);
         if (model.isGui3d()) {
@@ -1892,27 +2084,52 @@ public final class OutlineRenderer {
     }
 
     /**
-     * 描边最小位移(texel):亚 texel 平移会让描边落在 texel 边界,采样到半透明边缘
-     * 像素 → 描边破碎、发白(2026-12-13 实机"错误轮廓"根因)。
+     * 扁平描边形状纹理的最近邻超采样倍率(2026-12-19,取消 1 texel 位移下限的配套)。
+     * <p>
+     * 描边环 = 4 对角平移整张 quad + 形状纹理 alpha 遮罩。亚 texel 平移时 16×16 遮罩
+     * 经 GPU 双线性采样会在 1 texel 宽度内渐变 → 描边破碎发白(2026-12-13 旧下限的由来)。
+     * 烘焙后的形状纹理最近邻放大 4× 后,alpha 边界过渡从 1 texel 缩到 0.25 texel,
+     * 0.25 texel 级别的位移也能清晰成像 → thickness 可自由调细(不再被下限抬高)。
      */
-    private static final float MIN_OUTLINE_TEXELS = 1.0f;
+    static final int FLAT_SHAPE_UPSCALE = 4;
 
     /** 基准贴图边长(原版物品贴图 16px,{@link #THICKNESS_SCALE} 的分母口径)。 */
     private static final float BASE_TEXELS = 16.0f;
 
     /**
-     * 扁平描边的对角平移量(模型单位):{@code max(thickness × 0.5 / 16, 1 texel)}。
+     * 扁平描边的对角平移量(模型单位):{@code thickness × 0.5 / 16}(相对物品宽度语义)。
      * <p>
-     * 下限按<b>该 sprite 自己的分辨率</b>换算(16px → 1/16,32px → 1/32),保证任何分辨率
-     * 下描边都至少覆盖 1 个 texel;上限仍由 thickness 线性控制(相对物品宽度语义)。
+     * 2026-12-19 取消旧「最小 1 texel」下限:下限让 16×16 贴图上 thickness&lt;2 全部被抬到
+     * 1 texel(厚度无法调细)。亚 texel 平移的采样发虚改由形状纹理 4× 最近邻超采样
+     * ({@link #FLAT_SHAPE_UPSCALE})解决。
      *
      * @param thickness 描边厚度(相对物品宽度,见 {@code Config#THICKNESS})
-     * @param contents  精灵贴图数据(换算 texel 尺寸)
      * @return 平移量(模型单位)
      */
-    private static float flatOutlineOffset(float thickness, SpriteContents contents) {
-        float texel = MIN_OUTLINE_TEXELS / Math.max(1f, Math.max(contents.width(), contents.height()));
-        return Math.max(thickness * THICKNESS_SCALE / BASE_TEXELS, texel);
+    private static float flatOutlineOffset(float thickness) {
+        return thickness * THICKNESS_SCALE / BASE_TEXELS;
+    }
+
+    /**
+     * 最近邻整数倍放大 NativeImage(形状纹理超采样用):只复制像素不做插值 →
+     * 遮罩形状逐 texel 不变,仅提高亚 texel 采样分辨率。
+     */
+    private static NativeImage upsampleNearest(NativeImage src, int factor) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        NativeImage out = new NativeImage(w * factor, h * factor, false);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int abgr = src.getPixelRGBA(x, y);
+                for (int dy = 0; dy < factor; dy++) {
+                    int oy = y * factor + dy;
+                    for (int dx = 0; dx < factor; dx++) {
+                        out.setPixelRGBA(x * factor + dx, oy, abgr);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     /**
@@ -1949,10 +2166,9 @@ public final class OutlineRenderer {
             if (quadIndices == null || quadIndices.length == 0) {
                 continue;
             }
-            // 位移下限 1 texel(按该 sprite 分辨率换算):亚 texel 平移会把描边落在 texel
-            // 边界上,采样到半透明边缘像素 → 破碎、发白的"错误轮廓"(2026-12-13 实机:
-            // GUI/手持 thickness=1 时仅 0.5 texel,剑与长矛同时异常,展示框因缩放更大才侥幸正常)
-            float t = flatOutlineOffset(thickness, sprite.contents());
+            // 位移线性随 thickness(2026-12-19 取消 1 texel 下限;亚 texel 采样由
+            // 形状纹理 4× 超采样解决,见 FLAT_SHAPE_UPSCALE)
+            float t = flatOutlineOffset(thickness);
             // 唯一形状来源:混色/纯色/动画共用同一套烘焙(alpha 逐位一致 → 外形严格一致)。
             // 混色只改 RGB(色相取最近轮廓像素),动画走烘白 + 顶点色。
             ResourceLocation tex = shapeTextureFor(sprite, animated ? 0xFFFFFFFF : color,
@@ -1961,7 +2177,8 @@ public final class OutlineRenderer {
                 // 读图失败:宁可该 sprite 无描边,也不画实心白矩形(铁律 6.9)
                 continue;
             }
-            RenderType rt = fallback ? worldEmissiveOutlineRenderType(tex) : guiOutlineRenderType(tex);
+            RenderType rt = fallback ? worldEmissiveOutlineRenderType(tex)
+                    : (isInGuiRender() ? guiOutlineRenderType(tex) : worldFlatOutlineRenderType(tex));
             VertexConsumer consumer = outlineBuffers.getBuffer(rt);
             for (float[] off : DIAG_OFFSETS) {
                 pose.pushPose();
@@ -1998,6 +2215,36 @@ public final class OutlineRenderer {
                             .setLightmapState(RenderStateShard.NO_LIGHTMAP)
                             .createCompositeState(false));
             this.guiShapeRenderTypes.put(tex, type);
+        }
+        return type;
+    }
+
+    /**
+     * 世界版扁平描边"形状纹理" RenderType(自定义 shader,2026-12-19 写深度修复):
+     * 与 {@link #guiOutlineRenderType} 同着色器/纹理/半透明,但写深度且顶点经
+     * {@link DepthPushConsumer} 沿相机视线后推 → 本体后画仍盖住中心,展示框背板/
+     * 半透明水面/光影天空合成不再盖住描边。旧包 fsh 缺 OutlineDepthWrite 时退回 COLOR_WRITE。
+     */
+    private RenderType worldFlatOutlineRenderType(ResourceLocation tex) {
+        RenderType type = this.worldShapeRenderTypes.get(tex);
+        if (type == null) {
+            boolean depth = this.outlineDepthWriteUniform != null;
+            type = RenderType.create("enchanted_outlines_world_shape",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
+                            .setTextureState(new RenderStateShard.TextureStateShard(tex, false, false))
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(depth ? RenderStateShard.COLOR_DEPTH_WRITE
+                                    : RenderStateShard.COLOR_WRITE)
+                            .setLightmapState(RenderStateShard.NO_LIGHTMAP)
+                            .createCompositeState(false));
+            if (depth) {
+                this.worldDepthWriteTypes.add(type);
+            }
+            this.worldShapeRenderTypes.put(tex, type);
         }
         return type;
     }
@@ -2132,7 +2379,7 @@ public final class OutlineRenderer {
         queue.add(to);
     }
 
-    private ResourceLocation shapeTexture(ResourceLocation source, NativeImage src, int color, boolean reduce, boolean mix, int frame, boolean binaryAlpha, int starfieldFrame) {
+    private ResourceLocation shapeTexture(ResourceLocation source, NativeImage src, int color, boolean reduce, boolean mix, int frame, boolean binaryAlpha, int starfieldFrame, int upscale) {
         int rgb = color & 0xFFFFFF;
         // 烘白路径(顶点色乘色,如虹灯/cycle/星空亮度图)绝不压暗:白 × 压暗系数 = 灰,
         // 顶点色再乘一次 → 颜色被二次衰减(2026-12-13 回归修复)。
@@ -2142,7 +2389,7 @@ public final class OutlineRenderer {
         // 硬切路径(binaryAlpha)的 alpha 先于渐隐短路,不透明度不入键(opacityQ=0 哨兵)。
         int mixQ = mix ? mixStrengthQuantized() : 0;
         int opacityQ = binaryAlpha ? 0 : opacityQuantized();
-        ShapeKey key = new ShapeKey(source, rgb, reduce, mixQ, frame, binaryAlpha, opacityQ, starfieldFrame, 0);
+        ShapeKey key = new ShapeKey(source, rgb, reduce, mixQ, frame, binaryAlpha, opacityQ, starfieldFrame, upscale);
         ResourceLocation loc = this.shapeTextures.get(key);
         if (loc != null) {
             return loc;
@@ -2169,11 +2416,17 @@ public final class OutlineRenderer {
             logShapeFallback(source, "shape-bake-exception:" + e.getClass().getSimpleName());
             return null;
         }
+        if (upscale > 1) {
+            NativeImage big = upsampleNearest(img, upscale);
+            img.close();
+            img = big;
+        }
         loc = ResourceLocation.fromNamespaceAndPath("enchanted_outlines",
                 "shape/" + source.getNamespace() + "/"
                         + source.getPath().replace('/', '_') + "_"
                         + Integer.toHexString(rgb) + (mixQ > 0 ? "_s" + mixQ : "") + "_f" + frame
-                        + (binaryAlpha ? "_bin" : "") + "_o" + opacityQ);
+                        + (binaryAlpha ? "_bin" : "") + "_o" + opacityQ
+                        + (upscale > 1 ? "_u" + upscale : ""));
         Minecraft.getInstance().getTextureManager().register(loc, new DynamicTexture(img));
         this.shapeTextures.put(key, loc);
         enforceShapeTextureLimit();
@@ -2468,7 +2721,7 @@ public final class OutlineRenderer {
         int frame = this.spriteFrameTracker.getOrDefault(sprite.contents(), 0);
         return shapeTexture(sprite.contents().name(),
                 cropToFrame(src, sprite.contents().width(), sprite.contents().height(), frame),
-                color, reduce, mix, frame, binaryAlpha, starfieldFrame);
+                color, reduce, mix, frame, binaryAlpha, starfieldFrame, FLAT_SHAPE_UPSCALE);
     }
 
     /**
@@ -2776,7 +3029,7 @@ public final class OutlineRenderer {
         // key 须与 shapeTexture() 内部 key 完全一致(否则外层缓存永命中不了 →
         // 每帧重读 PNG):frame=0;binaryAlpha=false→opacityQ=量化值。
         int mixQ = mix ? mixStrengthQuantized() : 0;
-        ShapeKey key = new ShapeKey(texture, rgb, reduce, mixQ, 0, false, opacityQuantized(), starfieldFrame, 0);
+        ShapeKey key = new ShapeKey(texture, rgb, reduce, mixQ, 0, false, opacityQuantized(), starfieldFrame, 1);
         ResourceLocation cached = this.shapeTextures.get(key);
         if (cached != null) {
             return cached; // 已生成过:直接复用,不再读 PNG
@@ -2807,7 +3060,7 @@ public final class OutlineRenderer {
                         src.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
                     }
                 }
-                ResourceLocation loc = shapeTexture(texture, src, color, reduce, mix, 0, false, starfieldFrame);
+                ResourceLocation loc = shapeTexture(texture, src, color, reduce, mix, 0, false, starfieldFrame, 1);
                 src.close();
                 return loc;
             }
@@ -2958,24 +3211,81 @@ public final class OutlineRenderer {
     }
 
     /**
-     * 光影兼容:世界渲染半透明发光描边 RenderType(BLOCK_SHEET,扁平物品专用)。
+     * 世界版 3D 手持描边 RenderType(自定义 shader 分支,2026-12-19 写深度修复)。
+     * <p>
+     * 与 GUI 版 {@link #handOutlineRenderType()} 同着色器/图集/半透明,但写深度
+     * ({@code COLOR_DEPTH_WRITE})且顶点经 {@link DepthPushConsumer} 沿相机视线后推:
+     * 描边先画且深度略晚于壳 → 本体后画仍盖住中心;而之后绘制的展示框背板(展示框
+     * 物品本体先画描边后 flush)、半透明水面、光影天空/云合成不再盖住描边。
+     * 旧轮廓包覆盖的 outline.fsh 缺 OutlineDepthWrite uniform 时退回 COLOR_WRITE。
+     */
+    private RenderType worldHandOutlineRenderType() {
+        RenderType type = this.worldHandOutlineRenderType;
+        if (type == null) {
+            boolean depth = this.outlineDepthWriteUniform != null;
+            type = RenderType.create("enchanted_outlines_world_hand_outline",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
+                            .setTextureState(RenderStateShard.BLOCK_SHEET)
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(depth ? RenderStateShard.COLOR_DEPTH_WRITE
+                                    : RenderStateShard.COLOR_WRITE)
+                            .setLightmapState(RenderStateShard.NO_LIGHTMAP)
+                            .createCompositeState(false));
+            if (depth) {
+                this.worldDepthWriteTypes.add(type);
+            }
+            this.worldHandOutlineRenderType = type;
+        }
+        return type;
+    }
+
+    /** 世界版 3D 纯色手持描边 RenderType(动画色物品,写深度 + 视线后推)。 */
+    private RenderType worldHandOutlinePureRenderType() {
+        RenderType type = this.worldHandOutlinePureRenderType;
+        if (type == null) {
+            boolean depth = this.outlineDepthWriteUniform != null;
+            type = RenderType.create("enchanted_outlines_world_hand_outline_pure",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
+                            .setTextureState(new RenderStateShard.TextureStateShard(WHITE_TEXTURE, false, false))
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(depth ? RenderStateShard.COLOR_DEPTH_WRITE
+                                    : RenderStateShard.COLOR_WRITE)
+                            .setLightmapState(RenderStateShard.NO_LIGHTMAP)
+                            .createCompositeState(false));
+            if (depth) {
+                this.worldDepthWriteTypes.add(type);
+            }
+            this.worldHandOutlinePureRenderType = type;
+        }
+        return type;
+    }
+
+    /**
+     * 光影兼容:世界渲染描边 RenderType(BLOCK_SHEET,扁平物品专用)。
      * <p>
      * <b>为什么需要内置 shader:</b>Iris 默认 {@code allowUnknownShaders=false} 且光影激活时,
      * 自定义 core shader(如 {@code enchanted_outlines:outline})的绘制被 Iris 直接跳过
-     * (见 {@link #needVanillaShaderFallback()})→ 描边透明。改用内置
-     * {@code entity_translucent_emissive} shader 后,Iris 有完善 gbuffer 映射
-     * (ENTITY_TRANSLUCENT_EMISSIVE),光影可正确渲染描边。
+     * (见 {@link #needVanillaShaderFallback()})→ 描边透明。
      * <p>
-     * <b>为什么 emissive:</b>内置 {@code entity_translucent} 会乘 lightmap,Iris 的
-     * gbuffer 阶段会重写实体光照 → 描边在暗处变暗、失去"发光"感;emissive 变体
-     * 不乘 lightmap、RGB 全亮 → 描边始终是鲜艳的纯色(发光效果)。
+     * <b>为什么是 {@code entity_translucent} 而不是 {@code entity_translucent_emissive}</b>
+     * (2026-12-18 修复):emissive 变体在 Iris 里被覆盖到
+     * {@code ShaderKey.ENTITIES_EYES_TRANS} → 光影包的 {@code gbuffers_spidereyes}
+     * 程序,多个包(Complementary/Euphoria 等)只写 albedo/emissive 两个 gbuffer、
+     * 其余 gbuffer 留脏数据 → composite 打光不稳定 → 手持描边时隐时现闪烁。
+     * {@code entity_translucent} 映射到光影包的 entities/hand 程序(写完整 gbuffer),
+     * 顶点 lightmap 传 FULL_BRIGHT → 仍为全亮观感。
      * <p>
      * <b>扁平物品为何仍用 BLOCK_SHEET:</b>剑/工具等扁平物品是整张 16×16 平面 quad,
      * 形状全靠物品贴图的 alpha 遮罩(8 方向平移裁出轮廓)。改用纯白纹理会变成实心
-     * 方块。代价是内置 fsh 的 {@code texel × vertexColor} 会用物品贴图 RGB 染一遍
-     * 描边色(如铁剑灰 × 金色 ≈ 暗金)——这是"单纹理采样无法分离 alpha 与 RGB"的
-     * 硬限制;emissive 全亮下偏色比普通版轻。若开启 Iris 的 allowUnknownShaders,
-     * 自动回退自定义 shader,颜色完全准确。
+     * 方块。
      */
     private RenderType worldEmissiveOutlineRenderType() {
         RenderType type = this.worldOutlineRenderTypes.get(TextureAtlas.LOCATION_BLOCKS);
@@ -2983,31 +3293,37 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_world_outline",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER)
+                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
                             .setTextureState(RenderStateShard.BLOCK_SHEET)
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
                             .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
-                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            // 2026-12-19:写深度(顶点经 DepthPushConsumer 后推),修复光影/云朵、
+                            // 水面、展示框背板盖住描边(不写深度时 Iris 判为天空/背板后画盖住)。
+                            .setWriteMaskState(RenderStateShard.COLOR_DEPTH_WRITE)
                             .setLightmapState(RenderStateShard.LIGHTMAP)
                             .setOverlayState(RenderStateShard.OVERLAY)
                             .createCompositeState(false));
             this.worldOutlineRenderTypes.put(TextureAtlas.LOCATION_BLOCKS, type);
+            this.worldDepthWriteTypes.add(type);
         }
         return type;
     }
 
     /**
-     * 光影兼容:世界渲染半透明发光描边 RenderType(独立纹理)。
+     * 光影兼容:世界渲染描边 RenderType(独立纹理)。
      * <p>
      * 供<b>非方块图集的独立纹理路径</b>使用(盔甲/鞘翅/三叉戟投掷物实体的原纹理,
-     * 或 {@link #WHITE_TEXTURE} 纯白):独立纹理不触发 Iris 的方块材质反查,
-     * 消除"盾/三叉戟反射四周方块纹理"的 gbuffer 污染;emissive 不乘 lightmap →
-     * 描边全亮发光。
+     * 形状纹理,或 {@link #WHITE_TEXTURE} 纯白):独立纹理不触发 Iris 的方块材质反查,
+     * 消除"盾/三叉戟反射四周方块纹理"的 gbuffer 污染。
      * <p>
      * 用原纹理(盔甲等):形状由纹理 alpha 遮罩贴合(与无光影算法相同),颜色 =
      * 纹理 RGB × 描边色(内置 fsh 的 {@code texel × vertexColor},混合不可避免,
      * 但盔甲纹理多为中性色,混合后偏色轻)。用纯白纹理:输出纯描边色(形状由几何决定)。
+     * <p>
+     * ⚠️ shader 用 {@code entity_translucent}(不是 emissive,2026-12-18 修复:
+     * emissive 在 Iris 被映射到 gbuffers_spidereyes,写不完整 gbuffer → 闪烁),
+     * 详见 {@link #needVanillaShaderFallback()}。
      *
      * @param texture 采样纹理(盔甲基础材质 / elytra / trident 实体纹理 / 纯白)
      */
@@ -3017,16 +3333,18 @@ public final class OutlineRenderer {
             type = RenderType.create("enchanted_outlines_world_entity_outline",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER)
+                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
                             .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
                             .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
-                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            // 2026-12-19:写深度(顶点经 DepthPushConsumer 后推),同 BLOCK_SHEET 版说明。
+                            .setWriteMaskState(RenderStateShard.COLOR_DEPTH_WRITE)
                             .setLightmapState(RenderStateShard.LIGHTMAP)
                             .setOverlayState(RenderStateShard.OVERLAY)
                             .createCompositeState(false));
             this.worldOutlineRenderTypes.put(texture, type);
+            this.worldDepthWriteTypes.add(type);
         }
         return type;
     }
@@ -3549,8 +3867,8 @@ public final class OutlineRenderer {
      * @param uniform     true = 按 cube 尺寸自适应(等厚);false = 固定 scale(旧行为)
      * @param refDiag     均匀外扩的参考半对角线(模型单位,仅 uniform=true 时用)
      */
-    private static void renderPartInflated(PoseStack pose, ModelPart part, VertexConsumer consumer,
-                                           int packedColor, float scale, boolean uniform, float refDiag) {
+    private void renderPartInflated(PoseStack pose, ModelPart part, VertexConsumer consumer,
+                                    int packedColor, float scale, boolean uniform, float refDiag) {
         if (part == null || !part.visible) {
             return;
         }
@@ -3562,16 +3880,19 @@ public final class OutlineRenderer {
             float cy = (cube.minY + cube.maxY) / 2.0f / 16.0f;
             float cz = (cube.minZ + cube.maxZ) / 2.0f / 16.0f;
             // 自适应放大系数:小 cube 补足外扩量,使表面外扩厚度与参考一致
+            float dx = (cube.maxX - cube.minX) / 16.0f;
+            float dy = (cube.maxY - cube.minY) / 16.0f;
+            float dz = (cube.maxZ - cube.minZ) / 16.0f;
+            float diag = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
             float perCubeScale = scale;
             if (uniform) {
-                float dx = (cube.maxX - cube.minX) / 16.0f;
-                float dy = (cube.maxY - cube.minY) / 16.0f;
-                float dz = (cube.maxZ - cube.minZ) / 16.0f;
-                float diag = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
                 if (diag > 1e-4f) {
                     perCubeScale = 1.0f + (scale - 1.0f) * refDiag / diag;
                 }
             }
+            // 深度后推量必须 > 放大壳朝相机的最大位移(≤ (perCubeScale-1)×半对角线),
+            // 否则本体后画会被描边写入的深度挡住
+            raiseWorldDepthPush((perCubeScale - 1.0f) * diag * 0.5f + 0.01f);
             original.set(p.pose());
             // transform = T(c)·S·T(-c),复用同一对象(矩阵乘法是纯读源写目标)
             transform.identity()
@@ -3766,9 +4087,13 @@ public final class OutlineRenderer {
         setOutlineBlend(0.0f);
         // BUG1(2026-09-25):自定义 shader 的 GPU 采样同样统一换首帧烘焙纹理(同上)
         texture = animatedSampleTexture(texture);
-        RenderType type = this.armorRenderTypes.get(texture);
+        // 2026-12-19:世界描边写深度 + 视线后推(GUI preview 保持 COLOR_WRITE)。
+        boolean worldDepth = !isInGuiRender() && this.outlineDepthWriteUniform != null;
+        Map<ResourceLocation, RenderType> cache = worldDepth
+                ? this.armorRenderTypes : this.armorGuiRenderTypes;
+        RenderType type = cache.get(texture);
         if (type == null) {
-            type = RenderType.create("enchanted_outlines_armor",
+            type = RenderType.create(worldDepth ? "enchanted_outlines_armor" : "enchanted_outlines_armor_gui",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
                             .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
@@ -3776,10 +4101,14 @@ public final class OutlineRenderer {
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
                             .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
-                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            .setWriteMaskState(worldDepth ? RenderStateShard.COLOR_DEPTH_WRITE
+                                    : RenderStateShard.COLOR_WRITE)
                             .setLightmapState(RenderStateShard.NO_LIGHTMAP)
                             .createCompositeState(false));
-            this.armorRenderTypes.put(texture, type);
+            if (worldDepth) {
+                this.worldDepthWriteTypes.add(type);
+            }
+            cache.put(texture, type);
         }
         return type;
     }
@@ -3855,9 +4184,13 @@ public final class OutlineRenderer {
             // 读取理论不可达;真失败时原样 WHITE 恰是纯几何壳的正确语义(alpha 全 1)
             return worldEmissiveOutlineRenderType(shapeTex != null ? shapeTex : WHITE_TEXTURE);
         }
-        RenderType type = this.armorRenderTypes.get(WHITE_TEXTURE);
+        // 2026-12-19:世界描边写深度 + 视线后推(GUI preview 保持 COLOR_WRITE)。
+        boolean worldDepth = !isInGuiRender() && this.outlineDepthWriteUniform != null;
+        Map<ResourceLocation, RenderType> cache = worldDepth
+                ? this.geoRenderTypes : this.geoGuiRenderTypes;
+        RenderType type = cache.get(WHITE_TEXTURE);
         if (type == null) {
-            type = RenderType.create("enchanted_outlines_geo",
+            type = RenderType.create(worldDepth ? "enchanted_outlines_geo" : "enchanted_outlines_geo_gui",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
                             .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
@@ -3865,10 +4198,14 @@ public final class OutlineRenderer {
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
                             .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
-                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            .setWriteMaskState(worldDepth ? RenderStateShard.COLOR_DEPTH_WRITE
+                                    : RenderStateShard.COLOR_WRITE)
                             .setLightmapState(RenderStateShard.NO_LIGHTMAP)
                             .createCompositeState(false));
-            this.armorRenderTypes.put(WHITE_TEXTURE, type);
+            if (worldDepth) {
+                this.worldDepthWriteTypes.add(type);
+            }
+            cache.put(WHITE_TEXTURE, type);
         }
         return type;
     }
