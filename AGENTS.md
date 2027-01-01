@@ -73,8 +73,11 @@
      本体贴图 alpha 决定;<b>禁止</b>放大几何、禁止把 alpha 做 texel 膨胀、禁止用
      padding 纹理重映射 UV —— 任何改变 alpha 布局的做法都会改写外形(实机多轮反馈)。
   2. <b>颜色</b> = `shapeTextureFor(..., mix=true)` 烘焙时把 RGB 换成「描边色 ×
-     <b>最近轮廓像素</b>色相」;距离场由 `computeEdgeField` <b>一次 BFS</b>同时产出
-     「距离 + 最近轮廓像素索引」,alpha 渐隐与色相强度共用,结构上不可能分叉。
+     <b>最近轮廓像素</b>色相」;混色距离场由 `computeEdgeField` <b>一次 BFS</b>产出
+     「距离 + 最近轮廓像素索引」(色相强度衰减用);<b>alpha 渐隐</b>改用独立的
+     `computeInteriorEdgeField`(播种=形状轮廓边缘像素、向物品内部 BFS,2027-01-01 回补)：
+     旧实现两者共用 `computeEdgeField`(a>0 播种) → 不透明像素 dist 恒 0、渐隐退化成
+     统一乘系数;拆开后不改变已验证的光影混色/精细度口径。
   3. `emitQuadShape` 输出<b>精灵相对 UV 并钳制到 [0,1]</b>:模组 [0,1] 全图 UV 必须先
      归一化,不钳制会采到图集相邻精灵(整块色块事故)。
   4. <b>厚度线性可调（2026-12-19 取消旧 1 texel 位移下限）</b>：
@@ -187,13 +190,24 @@
     `OutlineRenderer.worldDepthWriteTypes`;描边专用 `OutlineBufferSource` 对登记 RT 返回
     `DepthPushConsumer`,把顶点位置以相机为原点缩放 `p × (1 + push/|p|)`(透视下屏幕 x/y
     与 UV 不变,仅视距 +push);
-  - **push 必须 > 外扩壳朝相机的最大位移**(否则本体后画被描边深度挡住):新增外扩发射器
-    必须调用 `raiseWorldDepthPush(位移 + 0.01f)`;每入口 `setOutlineAlphaBoost` 重置为 0.02;
+  - **push 必须 > 外扩壳朝相机的最大世界位移**（否则本体后画被描边深度挡住）：新增外扩发射器
+    必须调用 `raiseWorldDepthPushForShell(...)`（按 pose 矩阵逐角点算世界 z 位移并除以
+    径向深度增益 `cosθ=|z|/|p|`，加 0.01 边距）；**禁止**只传局部模型空间位移 ——
+    忽略 pose 缩放（EMF CEM 部件 scale 1.3~1.4、嵌套相乘）与屏幕边缘 cosθ 打折会导致
+    3D Armor 盔甲描边在转动时冒到本体之上（2027-01-01 事故）；每入口 `setOutlineAlphaBoost` 重置为 0.02;
   - 自定义 shader 无 GL alpha test → `outline.fsh` 新增 `OutlineDepthWrite` uniform 并在为 1 时
     丢弃 `a < 0.05`(否则整块矩形 quad 写深度);GUI 路径恒为 0;旧包覆盖的 `outline.fsh`
     缺该 uniform 时世界 RT 退回 `COLOR_WRITE`(向后兼容);
   - GUI / preview 路径用独立 COLOR_WRITE RT(`handOutlineRenderType` / `guiOutlineRenderType` /
     `armorGuiRenderTypes` / `geoGuiRenderTypes`),禁止把 GUI RT 登记进后推集合;
+    `renderHandOutline` 的 3D 手持分支必须按 `isInGuiRender()` 选 GUI/世界版 RT(否则背包小人
+    预览手持 3D 附魔物品会写脏 GUI 深度);
+  - GUI 判定必须覆盖<b>整个 Screen 渲染窗口</b>(`ScreenEvent.Render.Pre/Post` 置 GUI 标记,嵌套计数):
+    GUI 实体预览(背包角色小人)不经 `renderItem`,漏标会走世界深度写入 —— GUI 坐标量级大,
+    深度后推≈0 → 外扩壳挡住本体,盔甲整块变实心色块(2027-01-01 事故);
+  - 光影 fallback 通道默认 `entity_translucent_emissive`(`Config.IRIS_EMISSIVE_FALLBACK` 默认 true,
+    0.3.0 亮眼/泛光观感);仅当手持描边时隐时现闪烁时设 false 改用 `entity_translucent`
+    (translucent 会被光影包按世界光照打光 → 夜间发暗无泛光,2027-01-01 实机对比确认);
   - 新缓存均须在 `invalidateCaches()` 清空(`worldDepthWriteTypes` / `worldShapeRenderTypes` /
     `armorGuiRenderTypes` / `geoRenderTypes` / `geoGuiRenderTypes` / 世界版手持 RT 字段)。
 
@@ -299,6 +313,11 @@
   半对角线(refDiag=0.468 = 原版胸甲参考)→ 原版盔甲视觉不变、模组细分盔甲补足
   到相同厚度;鞘翅/投掷物/BEWLR 长枪共用 `renderPartInflated` 但传 `false` 保持
   原视觉。开关 `Config.ARMOR_UNIFORM_EXPAND`(默认 true)。
+  <b>自定义 Cube 子类(3D Armor 经 EMF CEM 注入的 EMFCube 等多小 cube 模型,2027-01-01)</b>:
+  uniform 时改走 `inflateCustomCube` 逐面恒定 δ 外扩(sx = 1 + 2δ/extent,δ = (scale-1)×refDiag/(2√3)),
+  不再用对角比例自适应 —— 后者对非立方体薄板/细条长轴位移远大于薄轴,相邻不同形状 cube
+  外壳错位 → 肩甲/边缘锯齿毛刺(鞘翅经 `renderPartInflated` uniform 路径同理)。原版 `ModelPart.Cube`
+  本体路径逐值不变;自定义分支仅依赖 `getClass() != ModelPart.Cube.class`(无 EMF 硬依赖)。
 - **鞘翅描边与盔甲同一系数铁律**(v0.1.7+):鞘翅描边<b>必须复用盔甲</b>的
   `ARMOR_INFLATE_PER_THICKNESS`(0.04)+ `ARMOR_REF_DIAG`(0.468)+ 均匀外扩
   (uniform=true),使同一 armorThickness 下鞘翅与盔甲外扩像素完全一致。

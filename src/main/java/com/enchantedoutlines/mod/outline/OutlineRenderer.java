@@ -166,10 +166,16 @@ public final class OutlineRenderer {
      * {@link #needVanillaShaderFallback()} 恒返回 false(且不更新全局缓存,避免污染
      * 世界渲染的光影判断)。
      * <p>
+     * <b>嵌套计数</b>:除 renderItem 单品级标记外,{@code ScreenEvent.Render.Pre/Post}
+     * 在<b>整个 Screen 渲染窗口</b>也置位本标记 —— 背包角色小人预览等 GUI 实体渲染
+     * 不经 renderItem,此前 isInGuiRender() 为 false → 1.0.0 把它当成世界描边写深度
+     * (GUI 坐标下深度后推≈0) → 外扩壳挡住盔甲本体,整件盔甲变实心色块。计数式
+     * (true +1 / false -1,下限 0)让 Screen 级与单品级嵌套互不覆盖。
+     * <p>
      * 放在本普通类而非 mixin 类:Mixin 会把非私有方法尝试合并进目标类,public
      * static 工具方法会抛 InvalidMixinException(2026-08-13 崩溃)。
      */
-    private static final ThreadLocal<Boolean> IN_GUI_RENDER = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Integer> GUI_RENDER_DEPTH = ThreadLocal.withInitial(() -> 0);
 
     /**
      * 当前正在描边的物品 ID(ThreadLocal,由各 mixin 入口设置 / finally 恢复)。
@@ -178,7 +184,7 @@ public final class OutlineRenderer {
      * {@code armorOutlineRenderType} 的光影纹理选择、光影 fallback 的纯白判定)
      * 查询<b>逐物品覆盖</b>(配置 {@code solidColorItems} / 程序化
      * {@code registerItemSolid})—— 这些决策点拿不到 stack,经本标记传递当前物品。
-     * 与 IN_GUI_RENDER / IN_ITEM_IN_HAND_RENDERER 同款模式(入口设 / finally 清)。
+     * 与 GUI 渲染标记 / IN_ITEM_IN_HAND_RENDERER 同款模式(入口设 / finally 清)。
      */
     private static final ThreadLocal<ResourceLocation> CURRENT_OUTLINED_ITEM = new ThreadLocal<>();
 
@@ -306,21 +312,22 @@ public final class OutlineRenderer {
     }
 
     /**
-     * 设置/清除 {@code GuiGraphics.renderItem} GUI 渲染标记。
+     * 进入/退出 GUI 渲染标记(嵌套计数:true 入栈 +1,false 出栈 -1,下限 0)。
      *
-     * @param in true = 进入 GUI 物品渲染(描边恒用自定义 shader,不按光影 fallback)
+     * @param in true = 进入 GUI 渲染上下文(描边恒用自定义 shader,不写世界深度)
      */
     public static void markGuiRender(boolean in) {
-        IN_GUI_RENDER.set(in);
+        int depth = GUI_RENDER_DEPTH.get();
+        GUI_RENDER_DEPTH.set(in ? depth + 1 : Math.max(0, depth - 1));
     }
 
     /**
-     * 查询当前是否处于 {@code GuiGraphics.renderItem} GUI 渲染上下文。
+     * 查询当前是否处于 GUI 渲染上下文(Screen 渲染窗口 / renderItem 单品渲染)。
      *
-     * @return true = GUI 屏幕空间渲染(不经 Iris,恒自定义 shader)
+     * @return true = GUI 屏幕空间渲染(不经 Iris,恒自定义 shader,不写深度)
      */
     public static boolean isInGuiRender() {
-        return IN_GUI_RENDER.get();
+        return GUI_RENDER_DEPTH.get() > 0;
     }
 
     /** 全亮光照(GUI 物品标准光照)。 */
@@ -359,6 +366,9 @@ public final class OutlineRenderer {
 
     /** 盔甲参考半对角线(模型单位):原版胸甲 body cube(8×12×4 像素)→ √(8²+12²+4²)/2/16 ≈ 0.468。包内可见(Geo 盔甲路径对齐外扩量用)。 */
     static final float ARMOR_REF_DIAG = 0.468f;
+
+    /** 立方体角点对角位移 → 面法线位移系数:1/(2√3)≈0.2887(见 inflateCustomCube)。 */
+    private static final float CUBE_FACE_INFLATE_FACTOR = 0.28867513f;
 
     /**
      * 4 个对角偏移方向(BEWLR v2.1 平坦捕获几何专用;扁平标准描边自 2026-12-13 起
@@ -459,8 +469,13 @@ public final class OutlineRenderer {
     private RenderType worldHandOutlineRenderType;
     /** 世界版 3D 纯色手持描边 RenderType(动画色物品,写深度 + 视线后推)。 */
     private RenderType worldHandOutlinePureRenderType;
-    /** 光影兼容世界渲染 RenderType 缓存(内置 emissive shader,按纹理区分:BLOCK_SHEET 与白色/独立纹理)。 */
+    /** 光影兼容世界渲染 RenderType 缓存(内置 entity_translucent,按纹理区分:BLOCK_SHEET 与白色/独立纹理)。 */
     private final Map<ResourceLocation, RenderType> worldOutlineRenderTypes = new HashMap<>();
+    /**
+     * 光影兼容世界渲染 RenderType 缓存(entity_translucent_emissive 亮光通道,0.3.0 观感):
+     * 由 {@link Config#IRIS_EMISSIVE_FALLBACK} 选中时使用;与上表分开缓存 → 配置切换即时生效。
+     */
+    private final Map<ResourceLocation, RenderType> worldEmissiveGlowRenderTypes = new HashMap<>();
     private BakedModel shieldModel;
     /** 生成 shieldModel 时使用的 transforms(blocking 与非 blocking 不同,需跟踪重建)。 */
     private ItemTransforms shieldTransforms;
@@ -1073,6 +1088,7 @@ public final class OutlineRenderer {
         this.spriteFrameTracker.clear(); // 帧感知:精灵重载后 contents 为新实例,旧记录随弱引用回收,显式清理兜底
         this.lumaCache.clear();
         this.worldOutlineRenderTypes.clear();
+        this.worldEmissiveGlowRenderTypes.clear();
         this.armorRenderTypes.clear();
         this.armorGuiRenderTypes.clear();
         this.geoRenderTypes.clear();
@@ -1659,7 +1675,13 @@ public final class OutlineRenderer {
         } else {
             // 动画色物品(虹灯/资源包 cycle):纯色渲染,不采 BLOCK_SHEET
             // (2026-12-05:与扁平路径 animated 语义对齐,修"虹灯×物品贴图过度渗透")
-            renderType = animated ? worldHandOutlinePureRenderType() : worldHandOutlineRenderType();
+            // GUI 实体预览(背包小人手持物品等)用 COLOR_WRITE 的 GUI 版 RT:
+            // 世界版写深度且坐标是 GUI 像素量级,会写脏 GUI 深度/遮挡本体。
+            if (isInGuiRender()) {
+                renderType = animated ? handOutlinePureRenderType() : handOutlineRenderType();
+            } else {
+                renderType = animated ? worldHandOutlinePureRenderType() : worldHandOutlineRenderType();
+            }
         }
         VertexConsumer consumer = outlineBuffers.getBuffer(renderType);
         if (model.isGui3d()) {
@@ -2329,6 +2351,87 @@ public final class OutlineRenderer {
     }
 
     /**
+     * alpha 渐隐专用的「轮廓边缘向内」距离场（4 邻接 BFS，曼哈顿语义）：
+     * 以<b>形状轮廓边缘像素</b>（不透明且 4 邻接透明，或位于贴图边界）为种子 dist=0，
+     * 仅在不透明像素内向物品内部递增；透明像素不参与扩散。
+     * <p>
+     * 与 {@link #computeEdgeField} 分开：后者仍供混色（色相衰减/最近轮廓像素），
+     * 保持已验证的光影混色/精细度口径不变；本方法仅供 alpha 渐隐（2027-01-01 回补）。
+     *
+     * @param src 源贴图
+     * @param w   宽
+     * @param h   高
+     * @return 距离数组（轮廓边缘=0，向内每像素 +1；全透明贴图无种子，值无意义）
+     */
+    private static float[] computeInteriorEdgeField(NativeImage src, int w, int h) {
+        float[] dist = new float[w * h];
+        java.util.ArrayDeque<Integer> queue = new java.util.ArrayDeque<>();
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int idx = y * w + x;
+                dist[idx] = Float.MAX_VALUE;
+                if (alphaAt(src, x, y) > 0 && isShapeBoundary(src, x, y, w, h)) {
+                    dist[idx] = 0f;
+                    queue.add(idx);
+                }
+            }
+        }
+        while (!queue.isEmpty()) {
+            int idx = queue.poll();
+            int cx = idx % w;
+            int cy = idx / w;
+            float next = dist[idx] + 1f;
+            if (cx > 0 && alphaAt(src, cx - 1, cy) > 0 && dist[idx - 1] > next) {
+                dist[idx - 1] = next;
+                queue.add(idx - 1);
+            }
+            if (cx < w - 1 && alphaAt(src, cx + 1, cy) > 0 && dist[idx + 1] > next) {
+                dist[idx + 1] = next;
+                queue.add(idx + 1);
+            }
+            if (cy > 0 && alphaAt(src, cx, cy - 1) > 0 && dist[idx - w] > next) {
+                dist[idx - w] = next;
+                queue.add(idx - w);
+            }
+            if (cy < h - 1 && alphaAt(src, cx, cy + 1) > 0 && dist[idx + w] > next) {
+                dist[idx + w] = next;
+                queue.add(idx + w);
+            }
+        }
+        return dist;
+    }
+
+    /**
+     * 是否为形状轮廓边缘像素：4 邻接存在透明像素，或位于贴图边界（贴图外视为透明）。
+     *
+     * @param src 源贴图
+     * @param x   像素 x
+     * @param y   像素 y
+     * @param w   宽
+     * @param h   高
+     * @return true = 轮廓边缘像素
+     */
+    private static boolean isShapeBoundary(NativeImage src, int x, int y, int w, int h) {
+        if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+            return true;
+        }
+        return alphaAt(src, x - 1, y) == 0 || alphaAt(src, x + 1, y) == 0
+                || alphaAt(src, x, y - 1) == 0 || alphaAt(src, x, y + 1) == 0;
+    }
+
+    /**
+     * 读取像素 alpha（0..255）。
+     *
+     * @param src 源贴图
+     * @param x   像素 x
+     * @param y   像素 y
+     * @return alpha 0..255
+     */
+    private static int alphaAt(NativeImage src, int x, int y) {
+        return (src.getPixelRGBA(x, y) >>> 24) & 0xFF;
+    }
+
+    /**
      * 距离场 BFS 扩散(4 邻接,曼哈顿语义;同时传播最近轮廓像素索引)。
      *
      * @param w       宽
@@ -2396,17 +2499,20 @@ public final class OutlineRenderer {
         }
         int w = src.getWidth();
         int h = src.getHeight();
-        // 距离场:每像素到最近"物品不透明像素"的曼哈顿距离(BFS 一次 O(w×h)),供
-        // 色相混合衰减与外缘渐隐共用;硬切路径(展示框)两者都不需要,跳过。
+        // 距离场：
+        // ① 混色（色相衰减/最近轮廓像素）：沿用 computeEdgeField（a>0 播种，已验证的光影混色口径）；
+        // ② alpha 渐隐：独立的「轮廓边缘向内」距离场（computeInteriorEdgeField）——
+        //    旧实现两者共用 a>0 播种场 → 不透明像素 dist 恒 0，渐隐退化成统一乘系数；
+        //    拆开后不改变混色/精细度观感。
         float mixRange = Math.max(1.5f, Math.max(w, h) / 8f);
-        // 混色:同时需要"最近轮廓像素"(色相取自轮廓,而不是物品内部);纯色只需距离
         int[] nearestEdge = mix ? new int[w * h] : null;
-        float[] distanceField = mix || !binaryAlpha ? computeEdgeField(src, w, h, nearestEdge)[0] : null;
-        // 关闭混色时描边为纯色,emissive 全亮下亮色会过曝刺眼 → 按源贴图平均感知亮度
-        // 压暗(色相不变);亮度按 source 缓存,同一贴图不同描边色不重复遍历。
+        float[] distanceField = mix ? computeEdgeField(src, w, h, nearestEdge)[0] : null;
+        float[] fadeField = !binaryAlpha ? computeInteriorEdgeField(src, w, h) : null;
+        // 关闭混色时描边为纯色，emissive 全亮下亮色会过曝刺眼 → 按源贴图平均感知亮度
+        // 压暗（色相不变）；亮度按 source 缓存，同一贴图不同描边色不重复遍历。
         float scale = reduce ? exposureScale(lumaOf(source, src)) : 1.0f;
         ShapeTexSpec spec = new ShapeTexSpec(rgb, scale, mixQ / 10f, opacityQ / 10f, mixRange,
-                binaryAlpha, starfieldFrame, distanceField, nearestEdge);
+                binaryAlpha, starfieldFrame, distanceField, fadeField, nearestEdge);
         NativeImage img;
         try {
             img = bakeShapeTexture(src, spec);
@@ -2443,12 +2549,13 @@ public final class OutlineRenderer {
      * @param mixRange       距离场影响半径(像素;混合衰减与渐隐共用)
      * @param binaryAlpha    true = alpha 二值化(展示框硬切)
      * @param starfieldFrame 星空亮度图帧号(-1 = 非星空)
-     * @param distanceField  距离场(null = 硬切路径不需要)
-     * @param nearestEdge    最近轮廓像素索引(null = 不做色相投影)
+     * @param distanceField  混色距离场（computeEdgeField；null = 不混色）
+     * @param fadeField      alpha 渐隐距离场（computeInteriorEdgeField；null = 硬切路径）
+     * @param nearestEdge    最近轮廓像素索引（null = 不做色相投影）
      */
     private record ShapeTexSpec(int rgb, float colorScale, float mixScale, float opacityInner,
                                 float mixRange, boolean binaryAlpha, int starfieldFrame,
-                                float[] distanceField, int[] nearestEdge) {
+                                float[] distanceField, float[] fadeField, int[] nearestEdge) {
     }
 
     /**
@@ -2464,6 +2571,7 @@ public final class OutlineRenderer {
         NativeImage img = new NativeImage(w, h, false);
         float opacityOuter = spec.opacityInner() * 0.4f;
         float[] distanceField = spec.distanceField();
+        float[] fadeField = spec.fadeField();
         int rgb = spec.rgb();
         int baseR = (rgb >> 16) & 0xFF;
         int baseG = (rgb >> 8) & 0xFF;
@@ -2479,15 +2587,16 @@ public final class OutlineRenderer {
                 int abgr = src.getPixelRGBA(x, y);
                 int a = (abgr >>> 24) & 0xFF;
                 float dist = distanceField != null ? distanceField[y * w + x] : 0f;
+                float fadeDist = fadeField != null ? fadeField[y * w + x] : 0f;
                 // alpha 二值化(2026-11-01,展示框不透明 v2):光影 fallback 的内置 emissive
                 // 不认 OutlineCutout,边缘渐变像素在 translucent 混合下半透明;cutout 变体
                 // 在 Iris 下不可见 → a>0 顶满,视觉等效硬切(与 fsh 的 a>0.05 切法一致)。
                 if (spec.binaryAlpha()) {
                     a = a >= BINARY_ALPHA_MIN ? 0xFF : 0;
-                } else if (a > 0 && distanceField != null) {
-                    // 整体半透明 + 外缘渐隐(2026-12-05 用户决策):内缘 = 滑条%,
-                    // 外缘 = 滑条%×0.4(默认 50 → 0.5/0.2,与旧常量逐值等价)。
-                    float fade = Math.min(1f, dist / spec.mixRange());
+                } else if (a > 0 && fadeField != null) {
+                    // 整体半透明 + 外缘渐隐（2026-12-05 用户决策）：轮廓边缘 = 滑条%,
+                    // 向物品内部渐隐到 滑条%×0.4（fadeField：轮廓边缘=0，向内递增）。
+                    float fade = Math.min(1f, fadeDist / spec.mixRange());
                     float k = spec.opacityInner() + (opacityOuter - spec.opacityInner()) * fade;
                     a = Math.round(a * k);
                 }
@@ -3288,12 +3397,18 @@ public final class OutlineRenderer {
      * 方块。
      */
     private RenderType worldEmissiveOutlineRenderType() {
-        RenderType type = this.worldOutlineRenderTypes.get(TextureAtlas.LOCATION_BLOCKS);
+        boolean emissive = Config.IRIS_EMISSIVE_FALLBACK.get();
+        Map<ResourceLocation, RenderType> cache = emissive
+                ? this.worldEmissiveGlowRenderTypes : this.worldOutlineRenderTypes;
+        ResourceLocation key = TextureAtlas.LOCATION_BLOCKS;
+        RenderType type = cache.get(key);
         if (type == null) {
-            type = RenderType.create("enchanted_outlines_world_outline",
+            type = RenderType.create(emissive ? "enchanted_outlines_world_outline_glow" : "enchanted_outlines_world_outline",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
+                            .setShaderState(emissive
+                                    ? RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER
+                                    : RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
                             .setTextureState(RenderStateShard.BLOCK_SHEET)
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -3304,7 +3419,7 @@ public final class OutlineRenderer {
                             .setLightmapState(RenderStateShard.LIGHTMAP)
                             .setOverlayState(RenderStateShard.OVERLAY)
                             .createCompositeState(false));
-            this.worldOutlineRenderTypes.put(TextureAtlas.LOCATION_BLOCKS, type);
+            cache.put(key, type);
             this.worldDepthWriteTypes.add(type);
         }
         return type;
@@ -3328,12 +3443,19 @@ public final class OutlineRenderer {
      * @param texture 采样纹理(盔甲基础材质 / elytra / trident 实体纹理 / 纯白)
      */
     private RenderType worldEmissiveOutlineRenderType(ResourceLocation texture) {
-        RenderType type = this.worldOutlineRenderTypes.get(texture);
+        boolean emissive = Config.IRIS_EMISSIVE_FALLBACK.get();
+        Map<ResourceLocation, RenderType> cache = emissive
+                ? this.worldEmissiveGlowRenderTypes : this.worldOutlineRenderTypes;
+        RenderType type = cache.get(texture);
         if (type == null) {
-            type = RenderType.create("enchanted_outlines_world_entity_outline",
+            type = RenderType.create(emissive
+                            ? "enchanted_outlines_world_entity_outline_glow"
+                            : "enchanted_outlines_world_entity_outline",
                     DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
                     RenderType.CompositeState.builder()
-                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
+                            .setShaderState(emissive
+                                    ? RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER
+                                    : RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
                             .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
                             .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                             .setCullState(RenderStateShard.NO_CULL)
@@ -3343,7 +3465,7 @@ public final class OutlineRenderer {
                             .setLightmapState(RenderStateShard.LIGHTMAP)
                             .setOverlayState(RenderStateShard.OVERLAY)
                             .createCompositeState(false));
-            this.worldOutlineRenderTypes.put(texture, type);
+            cache.put(texture, type);
             this.worldDepthWriteTypes.add(type);
         }
         return type;
@@ -3858,6 +3980,11 @@ public final class OutlineRenderer {
      * scale 改为<b>按自身尺寸自适应</b>:perCubeScale = 1+(scale-1)×refDiag/自身
      * 半对角线,使所有部件的表面外扩量一致(参考半对角线 refDiag 由调用方指定,
      * 取该模型主 cube 的半对角线 → 视觉与主 cube 一致,细分部分补足到相同厚度)。
+     * <p>
+     * <b>自定义 Cube 子类</b>(3D Armor 经 EMF CEM 注入的 EMFCube 等多小 cube 模型):
+     * uniform 时改用逐面恒定 δ 外扩(见 {@link #inflateCustomCube}),避免非立方体
+     * 薄板/细条自适应放大量随形状比例失衡 → 相邻 cube 外壳错位成锯齿毛刺。原版模型
+     * (ModelPart.Cube 本体)行为逐值不变。
      *
      * @param pose        渲染 PoseStack(已含部件变换)
      * @param part        盔甲部件 ModelPart
@@ -3874,38 +4001,188 @@ public final class OutlineRenderer {
         }
         Matrix4f original = new Matrix4f(); // 复用:保存/还原 cube 局部 pose
         Matrix4f transform = new Matrix4f(); // 复用:T(c)·S·T(-c) 临时
+        // 自定义 cube 的逐面外扩量 δ:立方体时与通用公式的面位移逐值一致
+        float faceDelta = (scale - 1.0f) * refDiag * CUBE_FACE_INFLATE_FACTOR;
         part.visit(pose, (p, path, index, cube) -> {
-            // cube 包围盒中心(像素单位 → 模型单位:像素/16)
-            float cx = (cube.minX + cube.maxX) / 2.0f / 16.0f;
-            float cy = (cube.minY + cube.maxY) / 2.0f / 16.0f;
-            float cz = (cube.minZ + cube.maxZ) / 2.0f / 16.0f;
-            // 自适应放大系数:小 cube 补足外扩量,使表面外扩厚度与参考一致
-            float dx = (cube.maxX - cube.minX) / 16.0f;
-            float dy = (cube.maxY - cube.minY) / 16.0f;
-            float dz = (cube.maxZ - cube.minZ) / 16.0f;
-            float diag = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-            float perCubeScale = scale;
-            if (uniform) {
-                if (diag > 1e-4f) {
-                    perCubeScale = 1.0f + (scale - 1.0f) * refDiag / diag;
-                }
-            }
-            // 深度后推量必须 > 放大壳朝相机的最大位移(≤ (perCubeScale-1)×半对角线),
-            // 否则本体后画会被描边写入的深度挡住
-            raiseWorldDepthPush((perCubeScale - 1.0f) * diag * 0.5f + 0.01f);
-            original.set(p.pose());
-            // transform = T(c)·S·T(-c),复用同一对象(矩阵乘法是纯读源写目标)
-            transform.identity()
-                    .translate(cx, cy, cz)
-                    .scale(perCubeScale)
-                    .translate(-cx, -cy, -cz);
-            p.pose().mul(transform);
-            try {
-                cube.compile(p, consumer, FULL_BRIGHT, OverlayTexture.NO_OVERLAY, packedColor);
-            } finally {
-                p.pose().set(original);
+            if (uniform && cube.getClass() != ModelPart.Cube.class) {
+                inflateCustomCube(p, cube, consumer, packedColor, faceDelta, original, transform);
+            } else {
+                inflateCube(p, cube, consumer, packedColor, scale, uniform, refDiag, original, transform);
             }
         });
+    }
+
+    /**
+     * 普通 cube(原版/单盒模型)描边壳:绕包围盒中心按比例放大(逐 cube 自适应见
+     * {@link #renderPartInflated} javadoc)。
+     *
+     * @param p           cube 所在 PoseStack.Pose
+     * @param cube        模型 cube
+     * @param consumer    顶点写入目标
+     * @param packedColor 描边色(ABGR 打包)
+     * @param scale       基础放大系数
+     * @param uniform     true = 按 cube 尺寸自适应(等厚)
+     * @param refDiag     均匀外扩的参考半对角线(模型单位)
+     * @param original    复用:保存/还原 pose 矩阵
+     * @param transform   复用:变换临时矩阵
+     */
+    private void inflateCube(PoseStack.Pose p, ModelPart.Cube cube, VertexConsumer consumer,
+                             int packedColor, float scale, boolean uniform, float refDiag,
+                             Matrix4f original, Matrix4f transform) {
+        // cube 包围盒中心(像素单位 → 模型单位:像素/16)
+        float cx = (cube.minX + cube.maxX) / 2.0f / 16.0f;
+        float cy = (cube.minY + cube.maxY) / 2.0f / 16.0f;
+        float cz = (cube.minZ + cube.maxZ) / 2.0f / 16.0f;
+        float dx = (cube.maxX - cube.minX) / 16.0f;
+        float dy = (cube.maxY - cube.minY) / 16.0f;
+        float dz = (cube.maxZ - cube.minZ) / 16.0f;
+        float diag = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+        float perCubeScale = scale;
+        if (uniform && diag > 1e-4f) {
+            perCubeScale = 1.0f + (scale - 1.0f) * refDiag / diag;
+        }
+        // 深度后推量必须盖过外扩壳朝相机方向的实际位移（世界空间，含 pose 缩放
+        // 与径向 z 增益）；旧实现直接用局部位移，3D Armor CEM 部件 scale 1.3~1.4 下不够。
+        raiseWorldDepthPushForShell(p, cx, cy, cz, Math.abs(dx) * 0.5f, Math.abs(dy) * 0.5f,
+                Math.abs(dz) * 0.5f, perCubeScale, perCubeScale, perCubeScale, 0.01f);
+        applyCubeShell(p, cube, consumer, packedColor, cx, cy, cz, perCubeScale, perCubeScale,
+                perCubeScale, original, transform);
+    }
+
+    /**
+     * 自定义 cube(3D Armor 经 EMF CEM 注入的 EMFCube 等多小 cube 模型)描边壳:
+     * 每个面沿自身法线外扩<b>固定 δ</b>(逐轴不等比放大 sx = 1 + 2δ/extent)。
+     * <p>
+     * <b>为何(2027-01-01,3D Armor 毛刺)</b>:通用自适应公式让外扩按「角点对角位移 =
+     * 常数」分配 —— 对非立方体薄板/细条,长轴方向位移远大于薄轴,相邻不同形状 cube 的
+     * 外壳错位 → 肩甲/边缘锯齿流苏。逐面恒定 δ 让相邻共面 cube 的外壳对齐成连续偏移面;
+     * 立方体 cube 时 δ = (scale-1)×refDiag/(2√3),与原版大 cube 的面外扩量逐值一致。
+     *
+     * @param p           cube 所在 PoseStack.Pose
+     * @param cube        自定义 cube
+     * @param consumer    顶点写入目标
+     * @param packedColor 描边色(ABGR 打包)
+     * @param delta       每面外扩量 δ(模型单位)
+     * @param original    复用:保存/还原 pose 矩阵
+     * @param transform   复用:变换临时矩阵
+     */
+    private void inflateCustomCube(PoseStack.Pose p, ModelPart.Cube cube, VertexConsumer consumer,
+                                   int packedColor, float delta, Matrix4f original, Matrix4f transform) {
+        float cx = (cube.minX + cube.maxX) / 2.0f / 16.0f;
+        float cy = (cube.minY + cube.maxY) / 2.0f / 16.0f;
+        float cz = (cube.minZ + cube.maxZ) / 2.0f / 16.0f;
+        float dx = (cube.maxX - cube.minX) / 16.0f;
+        float dy = (cube.maxY - cube.minY) / 16.0f;
+        float dz = (cube.maxZ - cube.minZ) / 16.0f;
+        float sx = axisDeltaScale(dx, delta);
+        float sy = axisDeltaScale(dy, delta);
+        float sz = axisDeltaScale(dz, delta);
+        // 深度后推量必须盖过外扩壳朝相机方向的实际位移（世界空间，含 pose 缩放
+        // 与径向 z 增益）；旧实现用局部 δ 导致 3D Armor CEM 部件 scale 1.3~1.4
+        // 时推力不够 → 某些角度描边壳比本体更近，显示在本体之上（2027-01-01）。
+        raiseWorldDepthPushForShell(p, cx, cy, cz, Math.abs(dx) * 0.5f, Math.abs(dy) * 0.5f,
+                Math.abs(dz) * 0.5f, sx, sy, sz, 0.01f);
+        applyCubeShell(p, cube, consumer, packedColor, cx, cy, cz, sx, sy, sz, original, transform);
+    }
+
+    /**
+     * 按当前 pose 矩阵计算外扩壳所需的世界空间深度后推量（2027-01-01 3D Armor 表层穿帮）。
+     * <p>
+     * 旧实现把局部模型空间的位移直接当后推量，漏了：
+     * <ul>
+     *   <li>pose 矩阵缩放：EMF CEM 部件 scale（3D Armor 的 body/arm 为 1.3~1.4，嵌套会相乘）
+     *       把外扩壳世界位移放大 30%+；</li>
+     *   <li>径向后推的深度增益：{@code p*(1+push/|p|)} 使 z 深度只增加
+     *       {@code push×(|z|/|p|)}，屏幕边缘/斜视角 cosθ 变小 → 推力打折。</li>
+     * </ul>
+     * 两者叠加时外扩壳仍可能比本体更近（玩家转动时角度变化 → 描边时隐时现地盖在本体上）。
+     * 逐角点用 pose 变换本体/壳角点，取 {@code (Δz + margin) / cosθ} 最大值保证壳角点
+     * 推到本体后方。
+     *
+     * @param p          cube 所在 pose（已含模型视图矩阵 = 相机相对坐标）
+     * @param cx,cy,cz   包围盒中心（模型单位）
+     * @param hx,hy,hz   三轴半尺寸（模型单位）
+     * @param sx,sy,sz   三轴放大系数（壳 = 中心 + 偏移 × s）
+     * @param margin     额外安全边距（模型单位）
+     */
+    private void raiseWorldDepthPushForShell(PoseStack.Pose p, float cx, float cy, float cz,
+                                             float hx, float hy, float hz,
+                                             float sx, float sy, float sz, float margin) {
+        Matrix4f m = p.pose();
+        Vector3f world = new Vector3f();
+        Vector3f dir = new Vector3f();
+        float required = 0f;
+        for (int i = 0; i < 8; i++) {
+            float ox = ((i & 1) == 0 ? 1f : -1f) * hx;
+            float oy = ((i & 2) == 0 ? 1f : -1f) * hy;
+            float oz = ((i & 4) == 0 ? 1f : -1f) * hz;
+            // 壳顶点相对本体顶点的局部位移（中心缩放：偏移 × (s-1)）
+            float dix = ox * (sx - 1.0f);
+            float diy = oy * (sy - 1.0f);
+            float diz = oz * (sz - 1.0f);
+            // 相机空间 z 位移（看向 -Z：dz > 0 = 朝相机靠近，会挡在本体前）
+            m.transformDirection(dix, diy, diz, dir);
+            float dz = dir.z();
+            if (dz <= 0f) {
+                continue;
+            }
+            // 壳角点相机空间位置 → 径向后推的 z 深度增益系数 cosθ = |z|/|p|
+            m.transformPosition(cx + ox + dix, cy + oy + diy, cz + oz + diz, world);
+            float len = world.length();
+            float cos = len > 1e-4f ? Math.abs(world.z()) / len : 1.0f;
+            if (cos < 0.15f) {
+                cos = 0.15f; // 极端贴脸/广角夹紧，避免后推量爆表
+            }
+            required = Math.max(required, (dz + margin) / cos);
+        }
+        if (required > 0f) {
+            raiseWorldDepthPush(required);
+        }
+    }
+
+    /**
+     * 单轴恒定 δ 放大系数:该轴外扩 δ → scale = 1 + 2δ/extent;零厚度轴不放大(返回 1)。
+     *
+     * @param extent 该轴尺寸(模型单位)
+     * @param delta  每面外扩量 δ(模型单位)
+     * @return 该轴放大系数
+     */
+    private static float axisDeltaScale(float extent, float delta) {
+        float abs = Math.abs(extent);
+        return abs > 1e-4f ? 1.0f + 2.0f * delta / abs : 1.0f;
+    }
+
+    /**
+     * 应用 T(c)·S(sx,sy,sz)·T(-c) 变换后编译 cube 发射顶点,随后还原 pose 矩阵。
+     * <p>
+     * 只改 `pose.pose()` 不改 `pose.normal()`：`ModelPart.Cube` 各面法线均为 ±坐标轴,
+     * 对角缩放不改变其方向（仅长度,`trustedNormals` 下不重新归一化）；斜法线自定义
+     * Cube 不在支持范围。
+     *
+     * @param p           cube 所在 PoseStack.Pose
+     * @param cube        模型 cube
+     * @param consumer    顶点写入目标
+     * @param packedColor 描边色(ABGR 打包)
+     * @param cx,cy,cz    包围盒中心(模型单位)
+     * @param sx,sy,sz    逐轴放大系数
+     * @param original    复用:保存/还原 pose 矩阵
+     * @param transform   复用:变换临时矩阵
+     */
+    private static void applyCubeShell(PoseStack.Pose p, ModelPart.Cube cube, VertexConsumer consumer,
+                                       int packedColor, float cx, float cy, float cz,
+                                       float sx, float sy, float sz,
+                                       Matrix4f original, Matrix4f transform) {
+        original.set(p.pose());
+        transform.identity()
+                .translate(cx, cy, cz)
+                .scale(sx, sy, sz)
+                .translate(-cx, -cy, -cz);
+        p.pose().mul(transform);
+        try {
+            cube.compile(p, consumer, FULL_BRIGHT, OverlayTexture.NO_OVERLAY, packedColor);
+        } finally {
+            p.pose().set(original);
+        }
     }
 
     /**

@@ -66,6 +66,8 @@
   "enchanted_outlines.config.mixStrength.tooltip": "Hue-mix strength percent (0-100%). 0 = pure outline color (same as the old 'Mix Outline With Item Colors' switch being OFF); 100 = full mixing (constant brightness/saturation, hue taken from item pixels, capped at 70% on the inner edge and fading outward). Shader-compat mode and non-GUI only; baking is quantized to 10% steps while dragging.",
   "enchanted_outlines.config.outlineOpacity": "Outline Opacity",
   "enchanted_outlines.config.outlineOpacity.tooltip": "Inner-edge outline opacity percent (10-100%). 100 = fully opaque inner edge; 50 (default) = the current look (translucent inner edge, feathering to roughly 40% at the outer edge). Hard-cut opaque paths such as item frames are unaffected.",
+  "enchanted_outlines.config.irisEmissiveFallback": "Emissive Outline Channel Under Shaders",
+  "enchanted_outlines.config.irisEmissiveFallback.tooltip": "Use entity_translucent_emissive for the outline under shader packs (default true = 0.3.0 bright/glow look, fullbright, not lit by world light). If the first/third-person held outline flickers on and off, turn this OFF to use entity_translucent instead. Shader-compat mode only.",
   "enchanted_outlines.config.armorPixelColorGlint": "Mix Armor Outline With Texture",
   "enchanted_outlines.config.armorPixelColorGlint.tooltip": "Shader-compat mode only (with shaders off, outlines are always pure color): when ON, armor/elytra/projectile outlines sample the original texture alpha mask (hug the layered texture silhouette; color mixes with the texture; no effect when Hue Mix Strength is 0). When OFF, the outline is a pure color (shape follows the model geometry).",
   "enchanted_outlines.config.outlineExposureReduce": "Reduce Exposure By Item Color",

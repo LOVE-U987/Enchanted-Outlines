@@ -353,7 +353,8 @@ class BakedShape:
 
     :param width: 宽
     :param height: 高
-    :param dist: 距离场（每像素到最近不透明像素的曼哈顿距离）
+    :param dist: 混色距离场（computeEdgeField：每像素到最近不透明像素的曼哈顿距离）
+    :param fade_dist: alpha 渐隐距离场（computeInteriorEdgeField：轮廓边缘=0，向内部递增）
     :param nearest: 最近不透明像素索引（-1 = 无）
     :param rgb: 烘焙后 RGB
     :param alpha: 烘焙后 alpha（0..255）
@@ -369,6 +370,7 @@ class BakedShape:
     width: int
     height: int
     dist: list[int]
+    fade_dist: list[int]
     nearest: list[int]
     rgb: list[tuple[int, int, int]]
     alpha: list[int]
@@ -438,6 +440,46 @@ def compute_edge_field(alpha: list[int], w: int, h: int) -> tuple[list[int], lis
     return dist, nearest
 
 
+def compute_interior_edge_field(alpha: list[int], w: int, h: int) -> list[int]:
+    """复刻 `computeInteriorEdgeField`：alpha 渐隐专用的「轮廓边缘向内」距离场。
+
+    种子 = 不透明且（4 邻接透明或位于贴图边界）的像素，dist=0；仅在不透明像素内
+    向内部 BFS（4 邻接曼哈顿）；透明像素不参与。
+
+    :param alpha: 逐像素 alpha（行优先，长度 w*h）
+    :param w: 宽
+    :param h: 高
+    :return: 距离数组（轮廓边缘=0，向内递增；全透明贴图无种子，值为大数）
+    """
+    inf = 1 << 30
+    dist = [inf] * (w * h)
+    queue: deque[int] = deque()
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            if alpha[idx] <= 0:
+                continue
+            if x == 0 or y == 0 or x == w - 1 or y == h - 1:
+                boundary = True
+            else:
+                boundary = (alpha[idx - 1] == 0 or alpha[idx + 1] == 0
+                            or alpha[idx - w] == 0 or alpha[idx + w] == 0)
+            if boundary:
+                dist[idx] = 0
+                queue.append(idx)
+    while queue:
+        idx = queue.popleft()
+        cx, cy = idx % w, idx // w
+        base = dist[idx] + 1
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < w and 0 <= ny < h:
+                ni = ny * w + nx
+                if alpha[ni] > 0 and dist[ni] > base:
+                    dist[ni] = base
+                    queue.append(ni)
+    return dist
+
+
 def average_luma(pixels: list[tuple[int, int, int, int]], w: int, h: int) -> float:
     """平均感知亮度（复刻 `averageLuma`：Rec.601 按 alpha 加权，输出 0..1）。
 
@@ -500,6 +542,7 @@ def bake_shape(tex: TextureData, params: SimParams) -> BakedShape:
     w, h = tex.width, tex.height
     alpha = [p[3] for p in tex.pixels]
     dist, nearest = compute_edge_field(alpha, w, h)
+    fade_dist = compute_interior_edge_field(alpha, w, h)
     mix_range = max(MIX_RANGE_MIN, max(w, h) / MIX_RANGE_DIVISOR)
     opacity_inner = params.opacity_q() / 10.0
     opacity_outer = opacity_inner * OPACITY_OUTER_FACTOR
@@ -514,13 +557,14 @@ def bake_shape(tex: TextureData, params: SimParams) -> BakedShape:
     for idx in range(w * h):
         a = alpha[idx]
         d = dist[idx]
-        baked_a[idx] = _baked_alpha(a, d, mix_range, opacity_inner, opacity_outer, params.binary_alpha)
+        baked_a[idx] = _baked_alpha(a, fade_dist[idx], mix_range, opacity_inner, opacity_outer,
+                                    params.binary_alpha)
         if mix_scale > 0.0:
             strength = mix_scale * (1.0 - min(1.0, d / mix_range))
             ni = nearest[idx]
             hue = tex.pixels[ni] if ni >= 0 else tex.pixels[idx]
             rgb[idx] = mix_hue(base_r, base_g, base_b, hue[0], hue[1], hue[2], strength)
-    return BakedShape(w, h, dist, nearest, rgb, baked_a, mix_range,
+    return BakedShape(w, h, dist, fade_dist, nearest, rgb, baked_a, mix_range,
                       opacity_inner, opacity_outer, mix_scale, color_scale, pure, luma)
 
 
@@ -529,7 +573,7 @@ def _baked_alpha(a: int, dist: int, mix_range: float, inner: float, outer: float
     """单像素烘焙 alpha（复刻 bakeShapeTexture 的 alpha 分支）。
 
     :param a: 源 alpha
-    :param dist: 到最近不透明像素的距离
+    :param dist: 渐隐距离（轮廓边缘=0，向物品内部递增）
     :param mix_range: 距离场影响半径
     :param inner: 内缘不透明度
     :param outer: 外缘不透明度
@@ -1247,7 +1291,7 @@ def _alpha_check(tex: TextureData, params: SimParams, baked: BakedShape) -> Chec
         a = pixel[3]
         if a <= 0:
             continue
-        expected = _baked_alpha(a, baked.dist[idx], baked.mix_range,
+        expected = _baked_alpha(a, baked.fade_dist[idx], baked.mix_range,
                                 baked.opacity_inner, baked.opacity_outer, params.binary_alpha)
         if baked.alpha[idx] != expected:
             mismatches += 1
@@ -1450,8 +1494,8 @@ SOURCE_INVARIANTS: tuple[Invariant, ...] = (
     Invariant("opacity-outer", "opacityOuter = spec.opacityInner() * 0.4f（外缘 40%）",
               (r"opacityOuter\s*=\s*spec\.opacityInner\(\)\s*\*\s*0\.4f",),
               method="bakeShapeTexture"),
-    Invariant("alpha-fade", "alpha 渐隐：fade=min(1, dist/mixRange)，a=round(a*k)",
-              (r"fade\s*=\s*Math\.min\s*\(\s*1f\s*,\s*dist\s*/\s*spec\.mixRange\(\)\s*\)",
+    Invariant("alpha-fade", "alpha 渐隐：fade=min(1, fadeDist/mixRange)，a=round(a*k)",
+              (r"fade\s*=\s*Math\.min\s*\(\s*1f\s*,\s*fadeDist\s*/\s*spec\.mixRange\(\)\s*\)",
                r"a\s*=\s*Math\.round\s*\(\s*a\s*\*\s*k\s*\)"),
               method="bakeShapeTexture"),
     Invariant("binary-alpha", "硬切阈值 BINARY_ALPHA_MIN = 32，a>=32 → 0xFF",
@@ -1469,6 +1513,11 @@ SOURCE_INVARIANTS: tuple[Invariant, ...] = (
     Invariant("exposure-scale", "exposureScale = 0.35f + 0.65f * luma（输出 0.35..1.0）",
               (r"return\s+0\.35f\s*\+\s*0\.65f\s*\*\s*luma\s*;",),
               method="exposureScale"),
+    Invariant("fade-edge-seed", "computeInteriorEdgeField 以轮廓边缘像素（不透明且 4 邻接透明/贴图边界）播种（dist=0, queue.add）",
+              (r"if\s*\(\s*alphaAt\s*\(\s*src\s*,\s*x\s*,\s*y\s*\)\s*>\s*0\s*&&\s*"
+               r"isShapeBoundary\s*\(\s*src\s*,\s*x\s*,\s*y\s*,\s*w\s*,\s*h\s*\)\s*\)\s*\{\s*"
+               r"dist\[idx\]\s*=\s*0f\s*;\s*queue\.add\s*\(\s*idx\s*\)\s*;",),
+              method="computeInteriorEdgeField"),
     Invariant("edge-seed", "computeEdgeField 以 a>0 播种（dist=0, srcIndex=idx）",
               (r"if\s*\(\s*a\s*>\s*0\s*\)\s*\{\s*dist\[idx\]\s*=\s*0f\s*;\s*"
                r"srcIndex\[idx\]\s*=\s*idx\s*;",),

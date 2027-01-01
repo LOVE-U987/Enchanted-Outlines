@@ -184,7 +184,7 @@ public abstract class GuiGraphicsMixin {
      * <p>
      * 旧实现用 RETURN 注入恢复标记,但 {@code GuiGraphics.renderItem} 方法体自带
      * try/catch(Throwable) → 包装 ReportedException 重抛:本体渲染一旦异常,RETURN
-     * 不执行,IN_GUI_RENDER 永久滞留 true → 之后 needVanillaShaderFallback() 恒 false,
+     * 不执行,GUI 渲染标记（嵌套计数）永久滞留 >0 → 之后 needVanillaShaderFallback() 恒 false,
      * 开光影用户的世界描边整体失效(直到下次 GUI 正常渲染)。改用 MixinExtras
      * WrapOperation 包住本体渲染调用,finally 恢复对异常路径全覆盖。
      */

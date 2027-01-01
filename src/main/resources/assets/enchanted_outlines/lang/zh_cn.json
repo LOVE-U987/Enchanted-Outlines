@@ -66,6 +66,8 @@
   "enchanted_outlines.config.mixStrength.tooltip": "色相混合强度百分比（0-100%）。0 = 纯描边色（等价旧「附魔光效混合物品颜色」关闭）；100 = 完整混色（亮度/饱和度恒定，色相取自物品像素，内缘封顶 70%，由内到外递减）。仅光影兼容模式且非 GUI 生效；拖动按 10% 一档烘培。",
   "enchanted_outlines.config.outlineOpacity": "描边不透明度",
   "enchanted_outlines.config.outlineOpacity.tooltip": "描边内缘不透明度百分比（10-100%）。100 = 内缘完全不透明；默认 50 = 现行观感（内缘半透明，向外缘渐隐到约 40%）。展示框等硬切不透明路径不受影响。",
+  "enchanted_outlines.config.irisEmissiveFallback": "光影下描边用自发光通道",
+  "enchanted_outlines.config.irisEmissiveFallback.tooltip": "开启光影时描边走 entity_translucent_emissive（默认 true = 0.3.0 的亮眼/泛光观感，全亮不参与世界光照）；若第一/第三人称手持描边出现时隐时现闪烁，改为关闭（改用 entity_translucent）。仅光影兼容模式生效。",
   "enchanted_outlines.config.armorPixelColorGlint": "盔甲光效混合纹理颜色",
   "enchanted_outlines.config.armorPixelColorGlint.tooltip": "仅光影兼容模式下生效（不开光影时描边恒为纯色）：开启时盔甲/鞘翅/投掷物描边采样原纹理 alpha 遮罩（贴合单层纹理轮廓，颜色与纹理混合；混色强度为 0 时本项无效）；关闭时描边为纯色（形状由模型几何决定）。",
   "enchanted_outlines.config.outlineExposureReduce": "纯色描边按物体颜色降曝光",

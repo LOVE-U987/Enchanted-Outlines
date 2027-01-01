@@ -23,6 +23,7 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent;
 import net.neoforged.neoforge.client.event.RegisterShadersEvent;
+import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.AddPackFindersEvent;
@@ -55,6 +56,29 @@ public class EnchantedOutlinesClient {
         NeoForge.EVENT_BUS.addListener(this::onLevelLoad);
         // 轮廓包选中状态启动首帧同步(见 OutlinePackManager#syncSelection)
         NeoForge.EVENT_BUS.addListener(this::onClientTick);
+        // 整个 Screen 渲染窗口标记为 GUI(2027-01-01):背包角色小人预览等 GUI 实体渲染
+        // 不经 GuiGraphics.renderItem,没有标记时 1.0.0 会走世界描边写深度(GUI 坐标下
+        // 深度后推≈0)→ 外扩壳挡住盔甲本体成实心色块。Pre/Post 成对出现,计数式嵌套。
+        NeoForge.EVENT_BUS.addListener(true, ScreenEvent.Render.Pre.class, this::onScreenRenderPre);
+        NeoForge.EVENT_BUS.addListener(this::onScreenRenderPost);
+    }
+
+    /**
+     * Screen 渲染开始(GUI 屏幕空间渲染):置 GUI 标记。
+     *
+     * @param event NeoForge ScreenEvent.Render.Pre(含容器屏/普通屏/GUI 层)
+     */
+    private void onScreenRenderPre(ScreenEvent.Render.Pre event) {
+        OutlineRenderer.markGuiRender(true);
+    }
+
+    /**
+     * Screen 渲染结束:恢复 GUI 标记(嵌套计数 -1)。
+     *
+     * @param event NeoForge ScreenEvent.Render.Post
+     */
+    private void onScreenRenderPost(ScreenEvent.Render.Post event) {
+        OutlineRenderer.markGuiRender(false);
     }
 
     /**

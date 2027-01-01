@@ -87,8 +87,8 @@ public class OutlinePackSelectScreen extends Screen {
      *
      * @param name        包名(builtin 卡为 {@link #BUILTIN_NAME})
      * @param description 描述纯文本(builtin 卡取翻译键,界面打开时定值)
-     * @param iconPath    pack.png 路径(builtin 卡为 null,用 JAR 资源图标/程序绘制兜底)
-     * @param packRoot    包根路径(外部包 = 文件夹/zip,预览屏读包内定义用;内置卡 null)
+     * @param iconPath    pack.png 路径(仅文件夹包;zip 包与内置卡为 null)
+     * @param packRoot    包根路径(外部包 = 文件夹/zip,预览屏读包内定义与 zip 包图标用;内置卡 null)
      * @param kind        卡片类型(内置程序化 / 内置虹灯 / 外部包)
      */
     private record Card(String name, String description, Path iconPath, Path packRoot, Kind kind) {
@@ -115,6 +115,8 @@ public class OutlinePackSelectScreen extends Screen {
     private final List<ResourceLocation> iconTextures = new ArrayList<>();
     /** 图标原始尺寸(包名 → [宽,高]),blit 需要纹理真实尺寸。 */
     private final java.util.Map<String, int[]> iconSizes = new java.util.HashMap<>();
+    /** 外部包名 → 已注册图标纹理 id(包名可含中文/大写/空格,不能直接拼进 ResourceLocation 路径)。 */
+    private final java.util.Map<String, ResourceLocation> iconIds = new java.util.HashMap<>();
     /** 内置卡程序图标(主菜单等无法实时预览时的降级显示)。 */
     private ResourceLocation builtinIconId;
     private ResourceLocation rainbowIconId;
@@ -168,19 +170,19 @@ public class OutlinePackSelectScreen extends Screen {
         for (OutlinePackManager.PackCandidate candidate : OutlinePackManager.scanPacks()) {
             Path root = candidate.path();
             Path icon = candidate.zip() ? null : root.resolve("pack.png");
-            if (icon == null || !Files.isRegularFile(icon)) {
-                icon = null; // zip 包图标暂不读(在压缩包内),画占位块
+            if (icon != null && !Files.isRegularFile(icon)) {
+                icon = null; // 文件夹包未提供 pack.png:画占位块(zip 包图标在 registerIcon 内从压缩包读)
             }
-            list.add(new Card(candidate.displayName(), OutlinePackManager.readDescription(root.resolve("pack.mcmeta")),
+            list.add(new Card(candidate.displayName(),
+                    OutlinePackManager.readDescription(root, candidate.zip()),
                     icon, candidate.path(), Kind.EXTERNAL));
         }
         registerBuiltinIcon();
         registerRainbowIcon();
         this.cards = List.copyOf(list);
-        for (Card card : this.cards) {
-            if (card.iconPath() != null) {
-                registerIcon(card);
-            }
+        for (int i = 2; i < this.cards.size(); i++) {
+            // 外部包纹理 id 用序号而非包名:中文/大写/空格包名拼进 ResourceLocation 路径会抛异常
+            registerIcon(this.cards.get(i), Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/external_" + (i - 2)));
         }
         clampScroll();
     }
@@ -215,6 +217,7 @@ public class OutlinePackSelectScreen extends Screen {
             ResourceLocation id = Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/" + BUILTIN_NAME);
             this.minecraft.getTextureManager().register(id, new net.minecraft.client.renderer.texture.DynamicTexture(img));
             this.iconTextures.add(id);
+            this.iconSizes.put(BUILTIN_NAME, new int[] {s, s});
             this.builtinIconId = id;
         } catch (Exception e) {
             EnchantedOutlines.LOGGER.warn("[OutlinePackSelect] 内置算法图标生成失败: {}", e.getMessage());
@@ -254,6 +257,7 @@ public class OutlinePackSelectScreen extends Screen {
             this.minecraft.getTextureManager().register(id,
                     new net.minecraft.client.renderer.texture.DynamicTexture(img));
             this.iconTextures.add(id);
+            this.iconSizes.put(BUILTIN_RAINBOW, new int[] {s, s});
             this.rainbowIconId = id;
         } catch (Exception e) {
             EnchantedOutlines.LOGGER.warn("[OutlinePackSelect] 内置虹灯图标生成失败: {}", e.getMessage());
@@ -315,12 +319,30 @@ public class OutlinePackSelectScreen extends Screen {
         }
     }
 
-    /** ImageIO 读取 pack.png(铁律 1:禁 NativeImage.read)注册为 DynamicTexture。 */
-    private void registerIcon(Card card) {
+    /**
+     * 读取包图标并注册为 DynamicTexture(铁律 1:ImageIO,禁 NativeImage.read)。
+     * 文件夹包读包根 pack.png,zip 包从压缩包内读 pack.png。
+     *
+     * @param card 外部包卡片
+     * @param id   已分配的安全纹理 id(包名可含中文/大写/空格,不得拼进 ResourceLocation 路径)
+     */
+    private void registerIcon(Card card, ResourceLocation id) {
         try {
-            BufferedImage image = ImageIO.read(card.iconPath().toFile());
+            BufferedImage image = null;
+            if (card.iconPath() != null) {
+                image = ImageIO.read(card.iconPath().toFile());
+            } else if (card.packRoot() != null && Files.isRegularFile(card.packRoot())) {
+                try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(card.packRoot().toFile())) {
+                    java.util.zip.ZipEntry entry = zip.getEntry("pack.png");
+                    if (entry != null) {
+                        try (InputStream in = zip.getInputStream(entry)) {
+                            image = ImageIO.read(in);
+                        }
+                    }
+                }
+            }
             if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0) {
-                return;
+                return; // 包未提供 pack.png 或无法解码:画占位块
             }
             com.mojang.blaze3d.platform.NativeImage nativeImage =
                     new com.mojang.blaze3d.platform.NativeImage(com.mojang.blaze3d.platform.NativeImage.Format.RGBA, image.getWidth(), image.getHeight(), false);
@@ -329,9 +351,9 @@ public class OutlinePackSelectScreen extends Screen {
                     nativeImage.setPixelRGBA(x, y, image.getRGB(x, y));
                 }
             }
-            ResourceLocation id = Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/" + card.name());
             this.minecraft.getTextureManager().register(id, new DynamicTexture(nativeImage));
             this.iconTextures.add(id);
+            this.iconIds.put(card.name(), id);
             this.iconSizes.put(card.name(), new int[] {image.getWidth(), image.getHeight()});
         } catch (Exception e) {
             EnchantedOutlines.LOGGER.warn("[OutlinePackSelect] 读取轮廓包图标失败: {}: {}",
@@ -347,6 +369,7 @@ public class OutlinePackSelectScreen extends Screen {
         }
         this.iconTextures.clear();
         this.iconSizes.clear();
+        this.iconIds.clear();
         this.builtinIconId = null;
         this.rainbowIconId = null;
     }
@@ -700,7 +723,8 @@ public class OutlinePackSelectScreen extends Screen {
         int iconX = x + 15;
         int iconY = y + (cardH - BUILTIN_ICON) / 2;
         if (icon != null) {
-            gui.blit(icon, iconX, iconY, 0, 0, BUILTIN_ICON, BUILTIN_ICON, 128, 128);
+            int[] size = this.iconSizes.getOrDefault(card.name(), new int[] {128, 128});
+            blitFullIcon(gui, icon, iconX, iconY, BUILTIN_ICON, size);
         } else {
             gui.fill(iconX, iconY, iconX + BUILTIN_ICON, iconY + BUILTIN_ICON, PANEL_BORDER);
             gui.drawCenteredString(this.font, "?", iconX + BUILTIN_ICON / 2, iconY + BUILTIN_ICON / 2 - 4, HINT);
@@ -744,7 +768,7 @@ public class OutlinePackSelectScreen extends Screen {
         ResourceLocation icon = iconTextureFor(card);
         if (icon != null) {
             int[] size = this.iconSizes.getOrDefault(card.name(), new int[] {EXT_ICON, EXT_ICON});
-            gui.blit(icon, x + 4, y + (rowH - EXT_ICON) / 2, 0, 0, EXT_ICON, EXT_ICON, size[0], size[1]);
+            blitFullIcon(gui, icon, x + 4, y + (rowH - EXT_ICON) / 2, EXT_ICON, size);
         } else {
             gui.fill(x + 4, y + (rowH - EXT_ICON) / 2, x + 4 + EXT_ICON, y + (rowH + EXT_ICON) / 2, PANEL_BORDER);
             gui.drawCenteredString(this.font, "?", x + 4 + EXT_ICON / 2, y + rowH / 2 - 4, HINT);
@@ -762,9 +786,28 @@ public class OutlinePackSelectScreen extends Screen {
         }
     }
 
+    /**
+     * 把整张图标纹理缩放到 size×size 的方框内绘制(完整显示,不裁剪)。
+     * <p>
+     * 必须使用 11 参 blit(屏幕宽高与纹理取样区域分开传):9 参重载
+     * {@code blit(icon, x, y, u, v, uWidth, vHeight, texW, texH)} 会把 uWidth/vHeight
+     * 同时当作屏幕尺寸与纹理取样区域 —— 传入显示尺寸(36/64)而贴图为 64/1080 时,
+     * 只会画出贴图左上角一小块(2027-01-01 图标只显示一部分事故)。
+     *
+     * @param gui     GuiGraphics 绘制上下文
+     * @param icon    已注册的图标纹理
+     * @param x       屏幕 x
+     * @param y       屏幕 y
+     * @param size    目标方框边长(屏幕像素)
+     * @param texSize 纹理原始尺寸 [宽, 高]
+     */
+    private static void blitFullIcon(GuiGraphics gui, ResourceLocation icon, int x, int y, int size, int[] texSize) {
+        gui.blit(icon, x, y, size, size, 0.0F, 0.0F, texSize[0], texSize[1], texSize[0], texSize[1]);
+    }
+
     /** 卡片对应的已注册图标纹理;未注册返回 null。 */
     private ResourceLocation iconTextureFor(Card card) {
-        ResourceLocation id = Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/" + card.name());
-        return this.iconTextures.contains(id) ? id : null;
+        ResourceLocation id = this.iconIds.get(card.name());
+        return id != null && this.iconTextures.contains(id) ? id : null;
     }
 }

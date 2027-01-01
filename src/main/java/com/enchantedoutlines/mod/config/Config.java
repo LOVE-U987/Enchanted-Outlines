@@ -171,6 +171,21 @@ public final class Config {
             .define("outlineExposureReduce", true);
 
     /**
+     * 光影兼容通道是否使用 {@code entity_translucent_emissive}（亮光/泛光，0.3.0 观感，默认 true）。
+     * <p>
+     * 2026-12-18 曾因 Iris 把 emissive 映射到 {@code gbuffers_spidereyes}（写不完整 gbuffer
+     * → 部分光影包手持描边时隐时现闪烁）而改成 {@code entity_translucent}；但 translucent 会
+     * 被光影包按世界光照/法线打光 → 夜间描边发暗、无泛光（2027-01-01 实机对比确认）。
+     * 现两者可选：true = emissive（亮眼、带泛光）；false = translucent（不闪烁但较暗）。
+     */
+    public static final ModConfigSpec.BooleanValue IRIS_EMISSIVE_FALLBACK = BUILDER
+            .comment("Use entity_translucent_emissive for the shader-compat outline channel (default true = 0.3.0 bright/glow look).",
+                    "光影下描边使用自发光通道（默认 true = 0.3.0 的亮眼/泛光观感）：",
+                    "true = entity_translucent_emissive（全亮 + 光影包泛光）；",
+                    "false = entity_translucent（不参与光影发光；若手持描边时隐时现闪烁则设为 false）。")
+            .define("irisEmissiveFallback", true);
+
+    /**
      * 关闭原版附魔紫光但保留彩色描边 (默认 false)。
      * <p>
      * 开启后拦截 {@code ItemRenderer} 的三个 foil/glint buffer 静态中枢

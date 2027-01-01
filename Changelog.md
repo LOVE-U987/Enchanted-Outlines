@@ -1,6 +1,118 @@
 # Enchanted Outlines Changelog
 
 ---
+## v1.0.1
+
+### 修复:3D Armor 盔甲描边在玩家转动时冒到装备本体之上(2027-01-01 反馈)
+
+- **现象**:装 3D Armor 后,装备表层描边随玩家/视角转动时有出现,盖在装备本体之上
+  (按设计描边壳应先画、本体后画盖住中心,只露出外扩环)。
+- **根因**:深度后推量 (`raiseWorldDepthPush`) 用的是**局部模型空间**的外扩位移,
+  但 3D Armor 经 EMF CEM 的部件带 `scale` (1.3~1.4,嵌套子模型还会相乘) → 外扩壳
+  世界位移被放大 30%+;且径向后推 `p×(1+push/|p|)` 的 z 深度增益只有
+  `push×cosθ = push×|z|/|p|`,屏幕边缘/斜视角 cosθ 变小。两者叠加时部分角点的外扩壳
+  深度比本体更近 → 本体 LEQUAL 深度测试失败 → 描边留在本体之上;转动时角度变化 → 时隐时现。
+- **修复**:新增 `raiseWorldDepthPushForShell`(inflateCube / inflateCustomCube 共用):
+  逐角点用当前 pose 矩阵变换本体/壳角点,取 `(Δz + margin) / cosθ` 最大值
+  (cosθ 夹紧 ≥0.15),把外扩壳推到本体后方;`margin=0.01`。
+- **同步**:`AGENTS.md` 6.12 push 规则改为必须用 `raiseWorldDepthPushForShell`。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`verify.py --no-compile` 0 错误;
+  `check_outline_algorithm.py` PASS。**需实机确认**:3D Armor 下转动玩家/视角时描边不再
+  盖到装备本体上,外扩环仍正常可见。
+
+### 修复:描边半透明渐隐未生效 —— 独立「轮廓边缘向内」距离场(2027-01-01)
+
+- **现象**:`outlineOpacity` 滑条只有整体乘系数效果(默认 50 → 所有描边像素统一半透明),
+  没有设计的「轮廓边缘 滑条% → 向物品内部 滑条%×0.4」渐变层次。
+- **根因**:`computeEdgeField` 以全部 a>0 像像素播种 dist=0,而渐隐分支只对 a>0 像素生效
+  → `fade` 恒为 0,`k` 恒等于 `opacityInner`(不透明度渐变退化为统一乘法)。
+- **修复**:新增 `computeInteriorEdgeField`(种子 = 形状轮廓边缘像素:不透明且 4 邻接透明/
+  贴图边界,仅在不透明像素内向内 BFS)专供 alpha 渐隐;`computeEdgeField` 保留给混色
+  (色相强度/最近轮廓像素)不动 → **不改变已验证的 t2 混色/精细度口径**;
+  `ShapeTexSpec` 同时携带 `distanceField`(混色)与 `fadeField`(渐隐)。
+- **同步**:`tools/check_outline_algorithm.py`(复刻 `compute_interior_edge_field`、
+  `_alpha_check` 改用 fade 场、新增 `fade-edge-seed` 不变量与 alpha-fade 正则)、`AGENTS.md` 3.5。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`check_outline_algorithm.py` PASS;`verify.py` 0 错误。
+  **需实机确认**:默认 `outlineOpacity=50` 时轮廓边缘→内部半透明渐变可见;若主目录配置为 100 则为 100%→40%。
+
+### 修复:开光影时描边缺「方形纹理」且不亮眼——retrace 定位为 fallback shader 被换(2027-01-01)
+
+- **现象**:开 Iris 光影时,手持/世界描边比 0.3.0 缺细节:轮廓上逐 texel 的贴图明暗
+  「方形纹理」没了,且不再亮眼(夜间发暗、无泛光);关光影正常。
+- **retrace 定位(从 0.3.0 建分支重走 `ff00cb2 → 014e2fa → 6db0fec`)**:
+  - ① 基线 0.3.0 正常;② `014e2fa` 出现「透明度丢失 + 精细度丢失」;③ `6db0fec` 出现
+    「发光度丢失,但透明度回归、精细度部分回归」;
+  - 拆分实验:step2 仅把 fallback shader 改回 `entity_translucent_emissive` → **完全修复**;
+    step2 仅关闭 4× 近邻超采样 → 精细度回归失败(轮廓更像模型);step2 仅把混色改回
+    0.3.0 RGB 乘法 → 不可用(发光、精细度丢失)。
+  - 结论:根因是 `6db0fec`(2026-12-18)把 fallback shader 从 `entity_translucent_emissive`
+    换成 `entity_translucent` → 描边被光影包按世界光照/法线打光(夜间发暗、无泛光);
+    `014e2fa` 的 HSL 混色与 `6db0fec` 的 4× 超采样是 1.0.0 精细度的正确组成,**保留**。
+- **修复**:两个世界 fallback RenderType 工厂默认使用 `entity_translucent_emissive`,新增配置
+  `irisEmissiveFallback`(默认 true = 0.3.0 亮眼/泛光;若第一/第三人称手持描边时隐时现闪烁
+  则设 false 切回 `entity_translucent`);两套 RT 分表缓存(`worldEmissiveGlowRenderTypes`,
+  已登记 `invalidateCaches`);`Config` 注释、配置界面「光影兼容」开关、zh/en 语言键、`AGENTS.md` 6.12 同步。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`verify.py --no-compile` 0 错误;retrace 分支实测
+  `retrace/t2-step2-emissive` 在 Complementary+Euphoria 下修复完成。
+
+### 修复:背包角色小人预览盔甲变实心色块(2027-01-01 反馈)
+
+- **现象**:背包界面角色小人预览里,附魔盔甲整块变成实心描边色(图 1)。
+- **根因**:`isInGuiRender()` 只在 `GuiGraphics.renderItem` 置位, GUI 实体预览
+  (`InventoryScreen.renderEntityInInventory`)不经 renderItem → `armorOutlineRenderType`
+  判定为世界描边写深度(`COLOR_DEPTH_WRITE` + `DepthPushConsumer`,而 GUI 坐标量级下
+  `push/|p|`≈0)→ 外扩壳写入比本体更近的深度挡住盔甲本体。
+- **修复**:GUI 标记改为嵌套计数(`GUI_RENDER_DEPTH`),`EnchantedOutlinesClient` 监听
+  `ScreenEvent.Render.Pre/Post`(Pre 带 receiveCanceled=true 与 Post 配对)把整个 Screen
+  渲染窗口(含容器屏/GUI 层)标为 GUI → 小人预览走 `armorGuiRenderTypes`(COLOR_WRITE);
+  `renderHandOutline` 的 3D 手持分支按 `isInGuiRender()` 选 GUI/世界版 RT。
+- **需实机确认**:背包小人盔甲预览恢复正常、手持 3D 附魔物品预览不写脏 GUI 深度。
+
+### 兼容:3D Armor(EMF CEM 多小 cube 盔甲模型)描边锯齿毛刺(2027-01-01 反馈)
+
+- **现象**:与 3D Armor(armor_3d + EMF CEM)一起使用时,盔甲肩甲/边缘描边出现锯齿流苏状「毛刺」。
+- **根因**:原版 `renderPartInflated` 逐 cube 绕自身中心按比例放大壳,`uniform=true` 时
+  `perCubeScale = 1+(scale-1)×ARMOR_REF_DIAG/diag`（按对角位移为常数分配）。3D Armor 的 CEM 模型是大量
+  非立方体薄板/细条 cube：长轴位移远大于薄轴,相邻不同形状 cube 外壳错位 → 毛刺。
+- **修复**:`renderPartInflated` 对自定义 Cube 子类（如 EMF `EMFCube`,非 `ModelPart.Cube` 本体）在 `uniform`
+  时改走 `inflateCustomCube`：逐面恒定 δ 外扩（`sx = 1 + 2δ/extent`, `δ = (scale-1)×refDiag/(2√3)`,立方体时与原版
+  面外扩量逐值一致）;无 EMF 硬依赖（仅 `getClass()` 判定）,原版/现有模组盔甲 `ModelPart.Cube` 路径逐值不变;
+  零厚度轴不放大。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`verify.py --no-compile` 0 错误;`check_outline_algorithm.py` PASS。
+  **需实机确认**:装 EMF+ETF+3D Armor 后肩甲毛刺是否消失、原版盔甲回归。
+
+### 修复:轮廓包界面图标只显示贴图一部分 / zip 图标与描述未读 / 非 ASCII 包名图标失败(2027-01-01 反馈)
+
+- **现象**:
+  1. 轮廓包选择界面里,内置卡图标(实际 1080×1080)与外部包 `pack.png`(如 64×64)
+     只显示左上角一块,看不到完整图标;
+  2. zip 轮廓包不显示图标(画占位块)、描述为空;包名含中文/大写/空格的包不显示图标。
+- **根因**:
+  1. `OutlinePackSelectScreen` 使用 9 参
+     `GuiGraphics.blit(icon, x, y, 0, 0, w, h, texW, texH)`:该重载把 `w/h` 同时当作屏幕尺寸与
+     纹理取样区域,传入显示尺寸(64/36)而贴图更大时 UV 只覆盖左上角一小片;内置卡还把
+     纹理尺寸硬编码为 `128×128`(实际资源为 1080×1080 / 1071×1080);
+  2. `rebuildCards` 对 zip 包把图标路径置 null 不读压缩包内 `pack.png`,且仍以
+     `root.resolve("pack.mcmeta")` 读描述(zip 路径拼子路径必然不存在);
+  3. 图标纹理 id 直接拼包名 `outlinepack_icon/<包名>`,`ResourceLocation` 路径仅允许
+     `[a-z0-9/._-]`,中文/大写/空格会抛 `ResourceLocationException`(仅 warn,无图标)。
+- **修复**:
+  - 新增 `blitFullIcon` 走 11 参 blit(`width/height` = 屏幕方框,
+    `uWidth/vHeight` = 整张纹理尺寸)把整图缩放到图标方框;内置卡纹理尺寸改从 `iconSizes`
+    读取,程序绘制兜底路径同步登记 128×128;
+  - `registerIcon` 对 zip 包经 `ZipFile` 读压缩包内 `pack.png`(文件夹包仍读包根文件);
+  - `OutlinePackManager` 新增 `readDescription(packRoot, zip)` 重载:zip 包经 `ZipFile`
+    读压缩包内 `pack.mcmeta`,JSON 解析抽为共用 `parseDescription`(文件夹与 zip 同一口径);
+    选择界面改调新重载,原 `readDescription(mcmetaPath)` 保留;
+  - 外部包纹理 id 改为 `outlinepack_icon/external_<序号>`,经 `iconIds`(包名 → id)映射
+    供渲染与释放找回,不再拼接包名。
+- **验证**:`compileJava` BUILD SUCCESSFUL;`python tools/verify.py --no-compile` 0 错误
+  (1 条既有 mixin 告警);独立 Java 脚本按 `registerIcon` zip 分支读取中文名 zip 内
+  `pack.png` → `OK 64x64`;直接调用编译产物 `OutlinePackManager.readDescription(Path, boolean)`
+  → zip 中文描述 `中文描述 · 测试 zip`、文件夹包描述正常、缺失 zip 返回空串。
+  **需实机确认**:轮廓包界面内置卡、文件夹包、zip 包、中文包名的图标与描述均正常显示。
+
+---
 ## v1.0.0
 
 ### 修复:扁平描边厚度无法调细 —— 取消 1 texel 位移下限,改形状纹理 4× 超采样(2026-12-19 反馈)

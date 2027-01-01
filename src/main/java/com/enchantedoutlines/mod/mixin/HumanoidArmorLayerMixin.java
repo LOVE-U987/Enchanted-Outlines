@@ -129,12 +129,12 @@ public abstract class HumanoidArmorLayerMixin {
         if (thickness <= 0f) {
             return;
         }
-        // 逐物品覆盖标记:深层混色决策经此查询 solidColorItems
-        OutlineRenderer.markOutlinedItem(stack);
         // ⚠️ GeckoLib 盔甲:GeckoLib 的 HumanoidArmorLayerMixin(WrapWithCondition on render)
         // 会拦截 renderArmorPiece 调用并 cancel → 正常情况下本 12 参 HEAD 不会触发;GeckoLib
         // 盔甲描边由 render 方法 HEAD 注入(enchantedoutlines$geckoLibArmorOutline)处理。这里
         // 检测并跳过,防止 GeckoLib wrap 未生效等边界情况走原版 renderArmorOutline(错位)。
+        // ⚠️ markOutlinedItem 必须放在所有 early-return 之后(2027-01-01):先 mark 再
+        // return 会让 CURRENT_OUTLINED_ITEM 残留到后续查询。
         if (OutlineRenderer.INSTANCE.isGeckoLibArmor(stack)) {
             return;
         }
@@ -149,6 +149,7 @@ public abstract class HumanoidArmorLayerMixin {
             @SuppressWarnings({"rawtypes", "unchecked"})
             HumanoidModel parent = (HumanoidModel) ((HumanoidArmorLayer<?, ?, ?>) (Object) this).getParentModel();
             parent.copyPropertiesTo(armorModel);
+            OutlineRenderer.markOutlinedItem(stack);
             try {
                 OutlineRenderer.INSTANCE.renderAzureLibArmorOutline(
                         pose, stack, entity, slot, color, thickness, armorModel);
@@ -193,6 +194,7 @@ public abstract class HumanoidArmorLayerMixin {
         HumanoidModel parent = (HumanoidModel) ((HumanoidArmorLayer<?, ?, ?>) (Object) this).getParentModel();
         parent.copyPropertiesTo(outlineModel);
 
+        OutlineRenderer.markOutlinedItem(stack);
         try {
             OutlineRenderer.INSTANCE.renderArmorOutline(pose, outlineModel, texture, color, thickness, slot);
         } catch (Throwable t) {

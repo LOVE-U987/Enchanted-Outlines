@@ -165,6 +165,7 @@ public class EnchantedConfigScreen extends Screen {
             case 4 -> { // shaders 光影兼容(混色强度滑条已移至「颜色与取色」,2026-12-06)
                 y = addBooleanRow(y, "armorPixelColorGlint", Config.ARMOR_PIXEL_COLOR_GLINT, widgetX);
                 y = addBooleanRow(y, "outlineExposureReduce", Config.OUTLINE_EXPOSURE_REDUCE, widgetX);
+                y = addBooleanRow(y, "irisEmissiveFallback", Config.IRIS_EMISSIVE_FALLBACK, widgetX);
             }
             case 5 -> { // compat 模组兼容
                 y = addBooleanRow(y, "taczCompat", Config.ENABLE_TACZ_COMPAT, widgetX);

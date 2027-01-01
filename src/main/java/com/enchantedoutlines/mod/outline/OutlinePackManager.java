@@ -180,6 +180,45 @@ public final class OutlinePackManager {
             return "";
         }
         try (Reader reader = Files.newBufferedReader(mcmetaPath)) {
+            return parseDescription(reader);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 读取包描述(文件夹包读包根 pack.mcmeta,zip 包从压缩包内读 pack.mcmeta)。
+     *
+     * @param packRoot 包根路径(文件夹目录或 zip 文件)
+     * @param zip      true = zip 文件包,false = 文件夹包
+     * @return 纯文本描述;缺失/解析失败返回 ""
+     */
+    public static String readDescription(Path packRoot, boolean zip) {
+        if (!zip) {
+            return readDescription(packRoot.resolve("pack.mcmeta"));
+        }
+        try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(packRoot.toFile())) {
+            java.util.zip.ZipEntry entry = zipFile.getEntry("pack.mcmeta");
+            if (entry == null) {
+                return "";
+            }
+            try (Reader reader = new java.io.InputStreamReader(
+                    zipFile.getInputStream(entry), java.nio.charset.StandardCharsets.UTF_8)) {
+                return parseDescription(reader);
+            }
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * pack.mcmeta JSON  → 描述纯文本(组件形式取 text;结构不符/解析失败返回 "")。
+     *
+     * @param reader pack.mcmeta 的 JSON reader(由调用方关闭)
+     * @return 纯文本描述;解析失败返回 ""
+     */
+    private static String parseDescription(Reader reader) {
+        try {
             JsonElement root = GsonHelper.fromJson(new Gson(), reader, JsonElement.class);
             if (root == null || !root.isJsonObject()) {
                 return "";
