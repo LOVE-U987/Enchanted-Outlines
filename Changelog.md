@@ -1,7 +1,8 @@
 # Enchanted Outlines Changelog
 
----
-## v1.0.1
+***
+
+## v1.0.2
 
 ### 改进:配置界面整理——跨分类搜索、拨动开关、依赖项置灰与缺失项补齐(2027-01-02)
 
@@ -28,7 +29,7 @@
   - 补齐界面缺失项 `armorUniformExpand`(置于「通用 → 厚度」,复用已有 zh/en 文案,
     默认值不变);
   - 语言键新增:search.label / search.hint / search.results / search.empty /
-    content.count / dep.*(4 条),zh_cn 与 en_us 同步。
+    content.count / dep.\*(4 条),zh\_cn 与 en\_us 同步。
 - **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py --no-compile`
   0 错误(Checkstyle 0 违规;38 个配置行语言键齐备,两语言各 137 项一致)。
   **需实机确认**:打开配置界面核对——搜索“光影/厚度/outline”结果与分类标题、无结果
@@ -121,7 +122,7 @@
     遮挡行为与旧版一致。无额外模型遍历/剔除开销。
   - 兼容:自定义 shader 路径新增只写颜色/只写深度 RT 缓存;光影 fallback 路径第一遍
     `COLOR_WRITE` + 第二遍用原版 cutout 实体程序(alpha 丢弃避免透明区域写脏深度);
-    旧轮廓包 shader 无 OutlineDepthWrite(无 alpha 丢弃)时退回单遍 COLOR_WRITE。
+    旧轮廓包 shader 无 OutlineDepthWrite(无 alpha 丢弃)时退回单遍 COLOR\_WRITE。
   - 校验:新缓存已登记 `invalidateCaches`;mixin 入口 `cancelArmorSeal()` 清理异常
     中途退出残留。
 - **修复:两遍法回归(远处整盔甲冒方格,同日反馈)** —— 盔甲本体顶点在实体共享缓冲里是
@@ -156,12 +157,11 @@
 - **动机**:开启光影后描边过曝刺眼 —— emissive 通道 (`entity_translucent_emissive`) 被 Iris
   映射到光影包的发光程序,由光影包按像素亮度叠加泛光/曝光;此前只有按物品亮度自动压暗的
   开关 `outlineExposureReduce`,没有手动可调的亮度旋钮。
-- **改动**:新增配置 `outlineGlowStrength` (double,0.1~1.0,默认 1.0;配置界面「光影兼容」页滑条,
+- **改动**:新增配置 `outlineGlowStrength` (double,0.1\~1.0,默认 1.0;配置界面「光影兼容」页滑条,
   步进 0.05) + `OutlineRenderer.glowTinted(argb)`:仅光影兼容的<b>世界自发光通道</b>
   (`needVanillaShaderFallback()` 且 `irisEmissiveFallback` 开启,非 GUI)把描边顶点色 RGB
   乘以该系数 (alpha 不变 → 色相、透明度不变)。只在各条 fallback 路径的顶点色注入
-  (扁平形状/手持 3D/盔甲/鞘翅投掷物/Geo/Lionfish 逐 cube/BEWLR 捕获/TACZ),
-  <b>不烘进形状纹理</b> → ShapeKey 与发光强度无关,拖动即时生效、不重烘纹理。
+  (扁平形状/手持 3D/盔甲/鞘翅投掷物/Geo/Lionfish 逐 cube/BEWLR 捕获/TACZ), <b>不烘进形状纹理</b> → ShapeKey 与发光强度无关,拖动即时生效、不重烘纹理。
 - **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误
   (编译 + Checkstyle + 铁律扫描 + zh/en 语言键 37 行齐备);`check_outline_algorithm.py` PASS。
   **需实机确认**:开光影把滑条拖到 0.5 左右描边泛光变弱、色相不变;GUI 与无光影描边不受影响。
@@ -169,12 +169,12 @@
 ### 优化:RPG 虹灯 —— OKLCh 极光色环 + 沿长度空间彩虹 + 流动(2027-01-01 起,2027-01-02 反馈修订)
 
 - **反馈与动机**:① 旧 HSB 全饱和彩虹黄/绿/青过曝、蓝偏暗(sRGB luma 跨度 0.856);
-  ② 第一版极光色环(L 0.63~0.78 + 10% 亮度呼吸)实机后「轮廓有时突然亮一下」;
+  ② 第一版极光色环(L 0.63\~0.78 + 10% 亮度呼吸)实机后「轮廓有时突然亮一下」;
   ③ 想要「同一件武器上同时看到多种颜色」—— 像彩虹那样沿武器长度变化。
 - **最终实现**:
   - **色环**(`ColorResolver.RAINBOW_RING`,与 `outline.fsh` 同表逐值一致):10 个 OKLCh 关键点
     品红→橙→金→黄绿(快掠, 占 4% 圈长)→薄荷→青→天蓝→靛蓝→紫→品红;关键点彩度按
-    「该色相在 sRGB 色域内可用最大彩度」取比例(离线固化);**L 拉平到 0.685~0.72**、
+    「该色相在 sRGB 色域内可用最大彩度」取比例(离线固化);**L 拉平到 0.685\~0.72**、
     **去掉亮度呼吸**(修 ②),整圈 sRGB luma 跨度 0.856 → 0.087;
     关键点间线性插值 (hue, L, C) → OKLCh→sRGB,越色域按 0.90 降彩度重试(不硬钳通道);
   - **空间彩虹渐变(③)**:`spatial = (u + 1 - v) / 2`(剑/工具贴图 = 剑柄→剑尖),沿长度铺满
@@ -203,7 +203,7 @@
 - **现象**:装 3D Armor 后,装备表层描边随玩家/视角转动时有出现,盖在装备本体之上
   (按设计描边壳应先画、本体后画盖住中心,只露出外扩环)。
 - **根因**:深度后推量 (`raiseWorldDepthPush`) 用的是**局部模型空间**的外扩位移,
-  但 3D Armor 经 EMF CEM 的部件带 `scale` (1.3~1.4,嵌套子模型还会相乘) → 外扩壳
+  但 3D Armor 经 EMF CEM 的部件带 `scale` (1.3\~1.4,嵌套子模型还会相乘) → 外扩壳
   世界位移被放大 30%+;且径向后推 `p×(1+push/|p|)` 的 z 深度增益只有
   `push×cosθ = push×|z|/|p|`,屏幕边缘/斜视角 cosθ 变小。两者叠加时部分角点的外扩壳
   深度比本体更近 → 本体 LEQUAL 深度测试失败 → 描边留在本体之上;转动时角度变化 → 时隐时现。
@@ -259,13 +259,13 @@
   `push/|p|`≈0)→ 外扩壳写入比本体更近的深度挡住盔甲本体。
 - **修复**:GUI 标记改为嵌套计数(`GUI_RENDER_DEPTH`),`EnchantedOutlinesClient` 监听
   `ScreenEvent.Render.Pre/Post`(Pre 带 receiveCanceled=true 与 Post 配对)把整个 Screen
-  渲染窗口(含容器屏/GUI 层)标为 GUI → 小人预览走 `armorGuiRenderTypes`(COLOR_WRITE);
+  渲染窗口(含容器屏/GUI 层)标为 GUI → 小人预览走 `armorGuiRenderTypes`(COLOR\_WRITE);
   `renderHandOutline` 的 3D 手持分支按 `isInGuiRender()` 选 GUI/世界版 RT。
 - **需实机确认**:背包小人盔甲预览恢复正常、手持 3D 附魔物品预览不写脏 GUI 深度。
 
 ### 兼容:3D Armor(EMF CEM 多小 cube 盔甲模型)描边锯齿毛刺(2027-01-01 反馈)
 
-- **现象**:与 3D Armor(armor_3d + EMF CEM)一起使用时,盔甲肩甲/边缘描边出现锯齿流苏状「毛刺」。
+- **现象**:与 3D Armor(armor\_3d + EMF CEM)一起使用时,盔甲肩甲/边缘描边出现锯齿流苏状「毛刺」。
 - **根因**:原版 `renderPartInflated` 逐 cube 绕自身中心按比例放大壳,`uniform=true` 时
   `perCubeScale = 1+(scale-1)×ARMOR_REF_DIAG/diag`（按对角位移为常数分配）。3D Armor 的 CEM 模型是大量
   非立方体薄板/细条 cube：长轴位移远大于薄轴,相邻不同形状 cube 外壳错位 → 毛刺。
@@ -307,7 +307,8 @@
   → zip 中文描述 `中文描述 · 测试 zip`、文件夹包描述正常、缺失 zip 返回空串。
   **需实机确认**:轮廓包界面内置卡、文件夹包、zip 包、中文包名的图标与描述均正常显示。
 
----
+***
+
 ## v1.0.0
 
 ### 修复:扁平描边厚度无法调细 —— 取消 1 texel 位移下限,改形状纹理 4× 超采样(2026-12-19 反馈)
@@ -364,7 +365,7 @@
 ### 新增:离线轮廓算法检查脚本 —— 非 jar 环境 · AI 可读轮廓数据(2026-12-18)
 
 - **新工具**:`tools/check_outline_algorithm.py`(不启动游戏/不构建 jar,纯 Python + Pillow + 源码静态扫描)。
-- **算法不变量**:从 `OutlineRenderer.java` 骨架文本校验 24 项不变量(THICKNESS_SCALE / 4 对角
+- **算法不变量**:从 `OutlineRenderer.java` 骨架文本校验 24 项不变量(THICKNESS\_SCALE / 4 对角
   `DIAG_OFFSETS` / `flatOutlineOffset` 公式 / 混色判定与 0.70 封顶 / 灰色保护 / 距离场半径 /
   alpha 渐隐与 `BINARY_ALPHA_MIN=32` / ABGR 打包不互换 R-B / 曝光压暗 0.35..1.0 /
   `computeEdgeField` 播种 / UV clamp01 / 单一烘焙来源);不经游戏即可发现"改坏算法"。
@@ -382,6 +383,7 @@
   匹配器负向注入(4 个注入违规均被捕获);`check_kb_notes` 同款思路——检查本身也要能抓到违规。
 - **登记**:`tools/verify_common.py::REQUIRED_TOOLS` 加入该工具;`tools/README.md`、
   `AGENTS.md` 铁律 8 补充说明;`verify --no-compile` 0 错误(1 条既有 mixin warn)。
+
 ### 修复:同一物品「手持 vs 世界」描边外形不一致 —— 混色退回单一烘焙(2026-12-13 实机收官)
 
 - **现象(用户三轮定位)**:钻石长矛手持与世界(展示框/GROUND)描边外形不一致;
@@ -422,7 +424,7 @@
   2. <b>颜色</b>新增 `edgeColorShapeTexture` / `bakeEdgeColorShape`:alpha 仍取本体贴图
      原样,只把 RGB 换成"描边色 × <b>最近轮廓像素</b>色相"的混合(4 邻接多源 BFS,
      强度按距离由内到外衰减到 0)→ 投影从轮廓开始、逐 texel 呈方块状;
-  3. `emitQuadShape` 回归精灵相对 UV,并<b>钳制 [0,1]</b>(模组 [0,1] 全图 UV 先归一化,
+  3. `emitQuadShape` 回归精灵相对 UV,并<b>钳制 \[0,1]</b>(模组 \[0,1] 全图 UV 先归一化,
      不钳制会采到图集相邻精灵 = 整块色块)。
 - **删除**:膨胀几何设施(`DilateGrid` / `bakeDilatedShape` / `outsideMask` /
   `writeDilatedPixels` / `expandFor` / `FlatExpand` / `flatDilationPixels` /
@@ -483,7 +485,7 @@
   方法名保留)。Iris 把它映射到 `ENTITIES_TRANSLUCENT` / `HAND_CUTOUT_DIFFUSE`
   (光影包的 entities / hand 程序,写完整 gbuffer);顶点 lightmap 仍传 `FULL_BRIGHT`
   → 全亮观感不变;原版 fsh 的 `alpha<0.1 discard` 不会裁到烘焙形状纹理
-  (默认不透明度 50 → alpha 0.2~0.5)。不改几何/形状来源,符合铁律 3.5。
+  (默认不透明度 50 → alpha 0.2\~0.5)。不改几何/形状来源,符合铁律 3.5。
 - **全自动、玩家零配置**:不新增任何配置项;`allowUnknownShaders` 仅作诊断日志字段,
   不参与判定;`needVanillaShaderFallback()` 仍为「光影激活 → 内置通道」。
 - **已证伪/回退的思路**:恢复 Iris 强制放行 mixin 让自定义描边 shader 在光影下绘制
@@ -509,7 +511,7 @@
 - **细节动效**:分类切换逐行错峰淡入(40ms 步进 easeOutCubic);两处列表滚动惯性
   (render 帧驱动指数衰减,滚轮改加速度,拖动滚动条绕过);滑条拖块悬停增亮。
 - 盔甲/鞘翅描边取色点(HumanoidArmorLayerMixin ×2、ElytraLayerMixin ×1)接入预览
-  覆盖(非预览时 PREVIEW_COLOR 为 null,逐值原语义,零行为变化)。
+  覆盖(非预览时 PREVIEW\_COLOR 为 null,逐值原语义,零行为变化)。
 - **预览热加载架构(v3.2,用户方向"更快的热加载")**:废弃模拟式预览,改为被预览包
   资源**热装进预览管线、零全量重载** —— 打开/切换预览即时生效。机制:预览屏按包
   组装 ResourceProvider(被预览包 PathPackResources/FilePackResources 优先,当前栈
@@ -536,7 +538,7 @@
 
 - **混色强度滑条(替代死配置 itemPixelColorGlint)**:新配置 `mixStrength`
   (0–100,默认 100)。0 = 纯描边色(等价旧开关 false);100 = 现行混色观感
-  (HUE_MIX_STRENGTH_MAX=0.70 封顶不变);烘培强度 = 滑条% × 距离场衰减。
+  (HUE\_MIX\_STRENGTH\_MAX=0.70 封顶不变);烘培强度 = 滑条% × 距离场衰减。
   形状纹理缓存键(ShapeKey)中的强度/不透明度均按 **10% 量化**,拖动滑条不会逐 1%
   爆纹理;超限由现有 LRU(shapeTextureCacheLimit)驱逐。
   **存量迁移**:NeoForge 在 Loading 事件前即以 spec.correct() 清除 spec 外未知键
@@ -573,11 +575,11 @@
   比对(现覆盖 TaczGunModelMixin → BedrockGunModel);原版/NeoForge 目标汇总为 1 条
   warn。版本升级签名变化导致的注入静默失效在此暴露。负向自测通过(注入
   `noSuchMethodExists` 目标 → exit 1)。
-- **知识库笔记格式校验**(`tools/check_kb_notes.py`,独立运行)：文件名《[日期][项目名] 主题》、
+- **知识库笔记格式校验**(`tools/check_kb_notes.py`,独立运行)：文件名《\[日期]\[项目名] 主题》、
   日期合法、蒸馏笔记必含来源与许可证、「未经用户验证的猜测」提示。存量违规已清零
   (2026-12-06：6 篇《》包裹文件名去书名号重命名并重建知识库索引；
   「来源与版本：」格式经校验器正则放宽后正常识别，Qliphoth 笔记无需改动)。
-- verify.py 新增 lint 分组并接入 mixin 目标检查;REQUIRED_TOOLS 同步扩到 8 个工具;
+- verify.py 新增 lint 分组并接入 mixin 目标检查;REQUIRED\_TOOLS 同步扩到 8 个工具;
   AGENTS.md 铁律 8 已更新。全量 `verify --no-compile` 0 错误,`verify_selftest` 11/11
   通过且未污染工作区,compileJava BUILD SUCCESSFUL。
 
@@ -599,8 +601,7 @@
   (颜色程序化生成,只吃 alpha 链),fallbackCycle 色无视觉影响;光影 fallback 的
   emissive 通道按顶点色着色 → 呈现包声明的流动色。无需在 ColorResolver 里做
   Iris 状态检测。
-- **avaritia-cosmic-pack**:补 `outline_meta.json` 声明 `#4F96C7 → #4AADB0 →
-  #478C99 → #456CAB`,20s smooth 循环(颜色取自 tools_sim 对 cosmic 场呼吸周期
+- **avaritia-cosmic-pack**:补 `outline_meta.json` 声明 `#4F96C7 → #4AADB0 → #478C99 → #456CAB`,20s smooth 循环(颜色取自 tools\_sim 对 cosmic 场呼吸周期
   4 相位的实测平均色 ×1.6 提亮);README/SKILL 随包副本同步更新。已知限制:
   均匀色无空间星图细节(逐像素星尘在 emissive 通道无法表达);盔甲开混色时
   动画色与盔甲纹理相乘(色调随纹理偏移,可接受)。
@@ -626,7 +627,7 @@
   彩色 glyph 叠加,饱和后仍是彩色星点),所以只有光影下"变纯色"。
 - **修复**:累加结果改为<b>阈值化星核</b> ——
   `star = clamp((sum - 1.15) / 0.38, 0, 1)`,`brightness = base + (1-base)*star`,
-  底色 `BASE = 0.70`。实测星点密度 14~26%(原 90%),四帧布局互不相同(闪烁跳变)。
+  底色 `BASE = 0.70`。实测星点密度 14\~26%(原 90%),四帧布局互不相同(闪烁跳变)。
 - **脉动补齐**:Path B 无法逐像素连续动画 → 新增<b>逐帧底色呼吸</b>
   `BREATHE = {1.00, 0.93, 0.86, 0.93}`(4 帧 = 1.6s 一次),帧切换时整体明暗起伏;
   仍是 4 张预烘纹理,零额外开销。另说明:`pulseEffect`(alpha 脉动)是独立配置,
@@ -679,7 +680,7 @@
     不再需要一轮轮埋临时日志;
   - `verify.py` 的「mixin 包内有未注册类」由 warn **升级为 error**
     (普通类放 mixin 包必然 IllegalClassLoadError);`verify_selftest` 对应用例同步改为
-    expect_error。
+    expect\_error。
 - **定位方法论留痕**:临时入口级诊断(`hand-color` / `armor-gate` / `armor-in` /
   `bewlr` / `*-exc`)按铁律 6 全部清理;过程中排除的假设:GUI/世界共用同一 shader 与
   uniform(`effect-uni` 证明 uniform 全就位)、手持未附魔(`ench=false` 属正常门禁)、
@@ -705,8 +706,8 @@
   emissive 通道 → 光影下描边尝试运行自定义 shader。**待实机判定**:
   若 Iris 对未知程序的世界绘制缺 gbuffer 语义(2026-12-05 曾实测消失),
   关掉配置即回退内置通道(降级安全)。
-- **声明式效果系统(制作省神)**:outline_meta.json 新增 `effect` 声明
-  (palette 循环 + star_density/star_size/twinkle_s),模组双路径自动实现,
+- **声明式效果系统(制作省神)**:outline\_meta.json 新增 `effect` 声明
+  (palette 循环 + star\_density/star\_size/twinkle\_s),模组双路径自动实现,
   **包作者零 GLSL**:
   - 无光影:内置 outline.fsh 扩展 EffectMode/EffectColor0..3/EffectParams
     uniforms(mode=0 原路径逐位不变);effect 物品 mode=1 → palette 底色
@@ -715,15 +716,15 @@
     顶点色 = palette 循环(fallbackCycle 机制并入 effect,旧键名兼容别名);
   - 接线:OutlineEffect(解析/钳制)、OutlinePackMeta.parseEffect、
     ColorResolver.packEffectColor、setOutlineAlphaBoost 公共入口统一喂
-    uniform(每绘制 ~7 次 set,低成本);OutlineDef 增 color(i)/periodTicks()
+    uniform(每绘制 \~7 次 set,低成本);OutlineDef 增 color(i)/periodTicks()
     访问器;ShapeKey/星空帧缓存机制不变。
-- **avaritia-cosmic-pack 改造为纯声明式**:删除包内 shaders/core/*
-  (GLSL 覆盖),outline_meta.json 改用 effect 声明 —— 升级后包体积只含
+- **avaritia-cosmic-pack 改造为纯声明式**:删除包内 shaders/core/\*
+  (GLSL 覆盖),outline\_meta.json 改用 effect 声明 —— 升级后包体积只含
   meta/png/README,效果由模组内置实现。
 - **修复(实机反馈"非光影下轮廓丢失")**:effect uniforms 在 outline.json 里
   用了 `"type": "vec4"` —— vanilla `Uniform.getTypeFromString` 只认
-  `int`/`float`/`matrix*`,vec4 解析为 -1 → 以 GL_INT 上传 vec4 location →
-  INVALID_OPERATION → EffectColor*/EffectParams 恒 0 → mode=1(cosmic 包)下
+  `int`/`float`/`matrix*`,vec4 解析为 -1 → 以 GL\_INT 上传 vec4 location →
+  INVALID\_OPERATION → EffectColor\*/EffectParams 恒 0 → mode=1(cosmic 包)下
   palette 全黑 → 星空描边画成黑色带 = 视觉"轮廓丢失"。修复:改用 vanilla
   惯例 `"type": "float", "count": 4`(同 ColorModulator/FogColor,上传走
   glUniform4f,与 GLSL vec4 声明匹配)。教训:shader json 的 uniform type
@@ -739,7 +740,7 @@
 - **fsh v2(无光影观感)**:底色由原版暗红紫改为 **4 相亮色循环**(#4F96C7 系,
   20s);星符命中率 10/101→10/33(≈30%)、半径 +40%、配色提亮、闪烁 50s→8.3s、
   漂移 1/3600→1/900(4×)。无缝约束重推:每日行数 = 16×scale = 8×mult+44 =
-  新哈希周期 P(cosmic_sim.py 断言同步:哈希行零翻转 ✓、命中率 ✓、preview 重渲染)。
+  新哈希周期 P(cosmic\_sim.py 断言同步:哈希行零翻转 ✓、命中率 ✓、preview 重渲染)。
 - **光影星空帧纹理(模组新能力,`outline/Starfield.java`)**:星空亮度图按帧
   预烘焙进形状纹理 RGB(底 0.72 灰 + 星符亮斑),emissive 输出 = 亮度图 × 顶点色
   (fallbackCycle 流动色)→ 光影下描边 = 流动色调 + 星星亮斑。帧语义 = 原版
@@ -755,7 +756,7 @@
   fsh 底色,两边观感同源。已知折衷:亮度图无色相,光影下星星 = 流动色的亮版
   (同色系星空),非原版粉白青多彩星(色相需逐帧彩色纹理,当前架构未做)。
 - 验证:`compileJava` BUILD SUCCESSFUL;`verify --no-compile` 0 错误(16 通过);
-  cosmic_sim 断言全过。实机观感待确认。
+  cosmic\_sim 断言全过。实机观感待确认。
 
 ### 新增:无尽之剑 cosmic 轮廓资源包(测试资源,2026-12-06)
 
@@ -767,14 +768,14 @@
 - **日循环无缝设计**:GameTime 每游戏日(24000 刻)归零,漂移速度取 1/3600 行/刻
   使每层日漂移恰为 4×scale = 2×mult+11 行(整数),tile 哈希行索引取模该值 →
   换日内容零重排(`tools_sim/cosmic_sim.py` numpy float32 移植断言:哈希行零翻转、
-  符号命中率 ≈10/101、渲染预览 preview.png)。
-- 随包附带 `SKILL.md`(轮廓资源包开发 skill 文档)。不携带 outline_meta.json
+  符号命中率 ≈10/101、渲染预览 preview\.png)。
+- 随包附带 `SKILL.md`(轮廓资源包开发 skill 文档)。不携带 outline\_meta.json
   (颜色全由 shader 决定,混色/曝光跟随用户配置)。已知限制同 vivid-shader-pack:
   Iris 下世界内描边回落内置通道,GUI 恒走本 shader;动画相位绑定世界日内时间。
 
 ### 新增:轮廓资源包一期 —— shader 覆盖 + 资源包算法开关(2026-11-08)
 
-- **outline_meta.json 算法开关**：轮廓资源包可在 `assets/enchanted_outlines/outline_meta.json`
+- **outline\_meta.json 算法开关**：轮廓资源包可在 `assets/enchanted_outlines/outline_meta.json`
   声明 `itemPixelColorGlint` / `armorPixelColorGlint` / `outlineExposureReduce`，
   覆盖全局配置的同名开关（未声明的字段跟随配置）。新增 `outline/OutlinePackMeta`，
   由 `OutlineResources#apply` 在每次资源重载时刷新；解析失败回落配置。
@@ -790,18 +791,17 @@
   同源（深海暗色 + 琥珀金），选中卡片琥珀金描边 + 角标；**单选语义**（一次只启用
   一个，点击已选中卡片 = 停用）；像素级滚动 + 可拖动滚动条；拖放 zip/文件夹即复制
   添加；「打开轮廓包文件夹…」/ 取消 / 应用 / 完成。选中包经 `AddPackFindersEvent`
-  注入为隐藏 vanilla 资源包 → JSON 定义 / outline_meta / shader 覆盖全部经完整
+  注入为隐藏 vanilla 资源包 → JSON 定义 / outline\_meta / shader 覆盖全部经完整
   资源栈生效；应用即触发资源重载（无变更不重载）。
   ### 调查:光影下描边颜色随环境变化(2026-12-05,定性为光影管线特性)
-
 - 现象:开光影(Bliss 等)时,描边颜色随场景环境漂移(露天暗/洞穴亮、色调随环境偏移)。
 - 排查(源码级):`allowUnknownShaders=true` 让 EO 自定义 core shader 在世界 pass
   绘制,但输出进入 Iris 的 gbuffer 而非主 framebuffer → 缺少 gbuffer 材质语义,
   composite 阶段丢弃 → **描边整体消失**(实测复现,已回退该配置)。
   光影下世界描边只能走被光影认识的程序通道:
-  `rendertype_entity_translucent_emissive` → ShaderKey.ENTITIES_EYES_TRANS →
-  ProgramId.SpiderEyes → Bliss `gbuffers_spidereyes`(all_vanilla_emissives.fsh,
-  SPIDER_EYES 分支)。
+  `rendertype_entity_translucent_emissive` → ShaderKey.ENTITIES\_EYES\_TRANS →
+  ProgramId.SpiderEyes → Bliss `gbuffers_spidereyes`(all\_vanilla\_emissives.fsh,
+  SPIDER\_EYES 分支)。
 - 根因(Bliss 源码):该分支的
   `autoBrightnessAdjust = mix(0.5, 100.0, exp(-10×exposure))` —— exposure 是
   光影的全屏自适应曝光(从 colortex4 读取),露天≈0.5、暗处最高 100 倍;叠加
@@ -865,7 +865,7 @@
 
 - 现象:开光影 + 混色开启时,3D 物品描边呈"暗金/深琥珀"(`颜色 = 描边色 × 物品贴图`),
   比 1.20.1 版本线同期明显更暗。
-- 根因:1.21.1 光影 fallback 的 3D 混色走 **emissive 采样 BLOCK_SHEET 原纹理**
+- 根因:1.21.1 光影 fallback 的 3D 混色走 **emissive 采样 BLOCK\_SHEET 原纹理**
   (`texel.rgb × vertexColor` = 物品色 × 描边色),金色描边被物品贴图整体染暗 ——
   1.20.1 线在 12-04(`65ba4e1`)已修过同一问题:混色的正确打开方式是**形状纹理
   烘焙**(mix=true → 形状纹理 rgb 烘为"描边色×贴图像素色",alpha 遮罩不变),
@@ -885,7 +885,7 @@
 
 - 现象:选中「RPG 虹灯效果」内置包后,3D 物品(方块/三叉戟等)描边颜色发暗浑浊,
   呈"物品颜色过度渗透"观感;盔甲在光影兼容模式同样受影响。
-- 根因:虹灯/资源包 cycle 定义的色相逐帧变化,而 **3D 描边路径恒采样 BLOCK_SHEET
+- 根因:虹灯/资源包 cycle 定义的色相逐帧变化,而 **3D 描边路径恒采样 BLOCK\_SHEET
   (物品贴图)× 顶点色**,虹灯随机色相 × 物品暗色贴图 = 浑浊脏色 —— 与扁平路径
   "动画色不参与混色"的既定语义不一致(注释原话"动画色再乘物体色无意义",
   扁平早已排除,3D 漏对齐);虹灯从偶发手动开关变为常驻内置包后暴露。
@@ -893,7 +893,6 @@
   光影 fallback 路径 `pureWhite` 判定加 animated)与盔甲 fallback 混色分支
   对动画色物品一律走纯色;新缓存已登记 invalidateCaches。
 - 注:非动画物品的 3D 混色行为不变(itemPixelColorGlint 语义不受影响)。
-
 - **RPG 虹灯升格为内置轮廓包（与内置程序化轮廓并列）**：配置项 `enableRPGRainbow`
   的动态彩虹算法升格为第二个内置包卡「RPG 虹灯效果」（程序生成彩虹环图标），
   选择器单选语义：内置程序化轮廓 / 内置 RPG 虹灯 / 外部包三选一，互斥。
@@ -905,6 +904,6 @@
   的等价表达（本体仍是 mod 内置资源 + 资源栈覆盖,不重复打包资源）。
   新增 `outline/OutlinePackManager` 与 `Config.outlinePacks` 配置项；
   tools/verify.py 铁律 1 检查新增 UI 图标白名单（registerIcon，非遮罩语义，
-  已过 verify_selftest）。
+  已过 verify\_selftest）。
 - 新增测试包 `tierline-pack` / `emerald-pulse-pack` / `neon-city-pack`（定义格式
   三分支：static / smoothstep 呼吸 + 厚度覆盖 / linear 快扫）。
