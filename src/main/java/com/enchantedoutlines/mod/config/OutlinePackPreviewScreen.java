@@ -111,7 +111,7 @@ public class OutlinePackPreviewScreen extends Screen {
     };
 
     /** 预览的包类型(取色分流)。 */
-    public enum Kind { BUILTIN, RAINBOW, EXTERNAL }
+    public enum Kind { BUILTIN, TRANSLUCENT, RAINBOW, EXTERNAL }
 
     /** 预览着色器程序名(与 OutlineRenderer.PREVIEW_SHADER_NAME 同值)。 */
     private static final String PREVIEW_SHADER_NAME = "outline_preview";
@@ -152,6 +152,8 @@ public class OutlinePackPreviewScreen extends Screen {
     private static String displayName(String packName, Kind kind) {
         return switch (kind) {
             case BUILTIN -> Component.translatable("enchanted_outlines.outlinepacks.builtin.name").getString();
+            case TRANSLUCENT -> Component.translatable(
+                    "enchanted_outlines.outlinepacks.builtinTranslucent.name").getString();
             case RAINBOW -> Component.translatable("enchanted_outlines.outlinepacks.builtinRainbow.name").getString();
             case EXTERNAL -> packName;
         };
@@ -384,6 +386,7 @@ public class OutlinePackPreviewScreen extends Screen {
         int cx = (x1 + x2) / 2;
         int cy = (y1 + y2) / 2;
         OutlineRenderer.markPreview(previewColorOrNull(stack), animatedPreview(stack));
+        OutlineRenderer.markPreviewTranslucent(this.kind == Kind.TRANSLUCENT);
         OutlineRenderer.markPreviewThickness(previewThickness(stack, false));
         try {
             PoseStack pose = gui.pose();
@@ -404,7 +407,7 @@ public class OutlinePackPreviewScreen extends Screen {
      */
     private Integer previewColorOrNull(ItemStack stack) {
         return switch (this.kind) {
-            case BUILTIN -> Config.defaultColorArgb();
+            case BUILTIN, TRANSLUCENT -> Config.defaultColorArgb();
             case RAINBOW -> rainbowColor(stack);
             case EXTERNAL -> externalColor(stack);
         };
@@ -463,6 +466,7 @@ public class OutlinePackPreviewScreen extends Screen {
         }
         ItemStack worn = this.armorStand.getItemBySlot(ARMOR_SLOTS[this.selectedArmor]);
         OutlineRenderer.markPreview(previewColorOrNull(worn), animatedPreview(worn));
+        OutlineRenderer.markPreviewTranslucent(this.kind == Kind.TRANSLUCENT);
         OutlineRenderer.markPreviewArmorThickness(previewThickness(worn, true));
         // 盔甲架实体渲染不经 GuiGraphics.renderItem(mixin 的 IN_GUI_RENDER 标记不会置位),
         // 手动置位强制走自定义描边着色器路径(否则开 Iris 时回退世界 emissive 通道)。

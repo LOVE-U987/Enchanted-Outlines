@@ -146,7 +146,7 @@ Thickness resolves separately: **per-item programmatic > pack definition > globa
 | `disableVanillaGlint` | `false` | Suppress the purple shimmer and keep only the outline — the combination most people want |
 | `enchantRarityAutoColor` | `false` | Unmapped enchantments take a rarity-derived color instead of the default |
 | `mixStrength` | `100` | Under shader packs: how much of the item's own pixel hue bleeds into the ring |
-| `outlineOpacity` | `50` | Inner-edge opacity; outer edge is `value × 0.4`, which is the feathered look |
+| `outlineOpacity` | `50` | Only used by the built-in Translucent Outline pack: silhouette-rim opacity, feathering inward to `value × 0.4` (other packs draw solid outlines and ignore it) |
 | `pulseEffect` | `false` | Slow breathing animation on outline intensity |
 
 ### Outline packs — data, not code

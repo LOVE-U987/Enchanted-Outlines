@@ -189,6 +189,12 @@ public final class OutlineRenderer {
     private static final ThreadLocal<ResourceLocation> CURRENT_OUTLINED_ITEM = new ThreadLocal<>();
 
     /**
+     * 虹灯顶点色渐变用的时间戳(ms):每次描边绘制入口 {@link #setOutlineAlphaBoost}
+     * 刷新一次,避免逐顶点调 System.currentTimeMillis()。
+     */
+    private static volatile long rainbowTimeMs = System.currentTimeMillis();
+
+    /**
      * 轮廓包选择界面「内置卡实时预览」标记(ThreadLocal,markPreview/clearPreview
      * 窗口内生效,计划 2.4)。PREVIEW_COLOR 覆盖 GuiGraphicsMixin 的取色
      * (previewColorOrResolve)—— 预览物品(钻石剑)未附魔,ColorResolver 会返回
@@ -200,6 +206,8 @@ public final class OutlineRenderer {
 
     private static final ThreadLocal<Integer> PREVIEW_COLOR = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> PREVIEW_ANIMATED = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    /** 预览屏「半透明轮廓」预览标记(ThreadLocal;null = 未预览,跟随当前选中轮廓包)。 */
+    private static final ThreadLocal<Boolean> PREVIEW_TRANSLUCENT = new ThreadLocal<>();
 
     /**
      * 进入预览窗口(内置卡逐帧调用):覆盖描边取色并可选动画色语义。
@@ -212,10 +220,21 @@ public final class OutlineRenderer {
         PREVIEW_ANIMATED.set(animated);
     }
 
+    /**
+     * 标记预览是否按半透明渐隐风格烘焙(预览屏按被预览包 kind 设置,显式 false 覆盖:
+     * 当前选中半透明包时预览其它包也显示实心;clearPreview 统一清)。
+     *
+     * @param translucent true = 半透明渐隐风格(内置轮廓包「半透明轮廓」)
+     */
+    public static void markPreviewTranslucent(boolean translucent) {
+        PREVIEW_TRANSLUCENT.set(translucent);
+    }
+
     /** 退出预览窗口(finally 清除,与 CURRENT_OUTLINED_ITEM 同款纪律)。 */
     public static void clearPreview() {
         PREVIEW_COLOR.remove();
         PREVIEW_ANIMATED.set(Boolean.FALSE);
+        PREVIEW_TRANSLUCENT.remove();
         PREVIEW_THICKNESS.remove();
         PREVIEW_ARMOR_THICKNESS.remove();
     }
@@ -430,6 +449,8 @@ public final class OutlineRenderer {
     private volatile Uniform effectModeUniform;
     private final Uniform[] effectColorUniforms = new Uniform[4];
     private volatile Uniform effectParamsUniform;
+    // 极光虹灯 shader 参数(EffectMode=2):x=相位(0..1) y=空间展开圈数
+    private volatile Uniform rainbowParamsUniform;
 
     /**
      * 内置预览专用着色器实例(与 outlineShader 同源同文件,但由 RegisterShadersEvent
@@ -501,6 +522,30 @@ public final class OutlineRenderer {
     /** GUI(preview 盔甲架)专用盔甲描边 RenderType 缓存(COLOR_WRITE,不写深度)。 */
     private final Map<ResourceLocation, RenderType> armorGuiRenderTypes = new HashMap<>();
 
+    /**
+     * 盔甲世界描边两遍法第一遍(只写颜色不写深度,COLOR_WRITE)光影 fallback 缓存。
+     * 本体后画时因为第一遍不写深度而直接覆盖内部失链/网格 → 只剩整体 2D 剪影。
+     */
+    private final Map<ResourceLocation, RenderType> armorFallbackColorTypes = new HashMap<>();
+
+    /** 同上,emissive 亮光通道变体(按 {@link Config#IRIS_EMISSIVE_FALLBACK} 分开缓存)。 */
+    private final Map<ResourceLocation, RenderType> armorFallbackColorGlowTypes = new HashMap<>();
+
+    /** 盔甲世界描边两遍法第二遍(只写深度,DEPTH_WRITE)自定义 shader 缓存。 */
+    private final Map<ResourceLocation, RenderType> armorDepthRenderTypes = new HashMap<>();
+
+    /** 盔甲世界描边两遍法第二遍(只写深度,DEPTH_WRITE)光影 fallback 缓存。 */
+    private final Map<ResourceLocation, RenderType> armorFallbackDepthTypes = new HashMap<>();
+
+    /** 盔甲世界描边两遍法:第一遍记录已通过的背面壳顶点,本体画完后回放为只写深度。 */
+    private final ArmorSealRecorder armorSealRecorder = new ArmorSealRecorder();
+    /** 第二遍使用的只写深度 RenderType(null = 无待补写)。 */
+    private RenderType armorSealRenderType;
+    /** true = 本次 renderArmorPiece 已有记录顶点,待 RETURN 补写深度。 */
+    private boolean armorSealPending;
+    /** 第一遍生成壳时抬高的视线后推量,第二遍只写深度时沿用(避免与共面本体 z-fighting)。 */
+    private float armorSealDepthPush = DEFAULT_WORLD_DEPTH_PUSH;
+
     /** 世界版 Geo 纯几何描边 RenderType 缓存(写深度 + 视线后推)。 */
     private final Map<ResourceLocation, RenderType> geoRenderTypes = new HashMap<>();
 
@@ -551,7 +596,8 @@ public final class OutlineRenderer {
     /**
      * 形状纹理缓存键:物品贴图 + 描边色(RGB) + 是否压暗曝光 + 量化混色强度(0..10,
      * 0=纯色) + 帧格索引(序列纹理帧感知,2026-10-25) + alpha 二值化(2026-11-01,
-     * 展示框不透明) + 量化不透明度(1..10,0=硬切路径不适用)。
+     * 展示框不透明) + 量化不透明度(1..10=半透明渐隐档位,0=实心或硬切,二者靠
+     * binaryAlpha 维区分)。
      * <p>
      * 强度/不透明度按 10% 量化(2026-12-06「混色强度/描边不透明度」滑条):拖动
      * 最多 11 档/键,防逐 1% 爆纹理;超限由 LRU(shapeTextureCacheLimit)驱逐。
@@ -953,6 +999,296 @@ public final class OutlineRenderer {
     }
 
     /**
+     * 3D 描边壳的「朝向相机面」判定(2027-01-02,背面剔除的唯一判据来源)。
+     * <p>
+     * 所有描边 RenderType 都是 {@code NO_CULL}(扁平形状纹理需双面可见),3D 壳的正/背/内部面
+     * 全发射 → 半透明轮廓包下叠加成「半透明保护层」并透出内部结构。本方法判定一个壳 quad
+     * 是否朝向相机(应发射),供全部 3D 发射器共用:
+     * <ul>
+     *   <li><b>世界空间</b>(pose 为相机相对坐标,相机在原点、朝 -Z):{@code dot(n, c) < 0};</li>
+     *   <li><b>GUI 正交空间</b>(pose z 越大越靠近观察者:GameRenderer GUI ortho
+     *       {@code setOrtho(0,w,h,0,1000,guiFarPlane)} + modelview {@code 10000 - guiFarPlane}):
+     *       {@code n.z > 0}。</li>
+     * </ul>
+     *
+     * @param nx,ny,nz 渲染空间面法线
+     * @param cx,cy,cz 渲染空间面中心
+     * @param gui      true = GUI 正交空间,false = 世界相机空间
+     * @return true = 朝向相机,应发射
+     */
+    static boolean isFacingCamera(float nx, float ny, float nz,
+                                  float cx, float cy, float cz, boolean gui) {
+        return gui ? nz > 0f : nx * cx + ny * cy + nz * cz < 0f;
+    }
+
+    /**
+     * 3D 描边壳的「朝相机面」过滤器:只发射朝向相机的壳面,背向相机与朝向内部的壳面丢弃。
+     * <p>
+     * 每个立方体只保留朝向相机的 3 个面,与不透明几何的面剔除观感一致。判据统一委托
+     * {@link #isFacingCamera}(世界:面法线 · 面中心 &lt; 0;GUI 正交空间:法线 z &gt; 0);
+     * 顶点须按 quad(4 顶点)写入(cube.compile / TaCZ compile 恒为 quad)。
+     * 世界盔甲两遍法的 {@link ArmorSealRecorder} 只记录通过的朝相机面顶点(第二遍仍只封可见环)。
+     */
+    static final class FrontFaceCullConsumer implements VertexConsumer {
+        /** 单个 quad 的顶点数。 */
+        private static final int QUAD_VERTS = 4;
+        /** 主 consumer:过滤后的朝相机壳顶点写入这里(通常是 DepthPushConsumer 等代理)。 */
+        private final VertexConsumer delegate;
+        /** true = GUI 正交空间(观察者沿 +Z 方向,法线 z > 0 为朝相机);false = 世界相机空间。 */
+        private final boolean gui;
+        /** 可选:记录通过的顶点供本体画完后第二遍只写深度(null = 不记录)。 */
+        private final ArmorSealRecorder recorder;
+        /** 当前 quad 已收集的顶点数据(位置/颜色/UV/叠加/光照/法线)。 */
+        private final float[] px = new float[QUAD_VERTS];
+        private final float[] py = new float[QUAD_VERTS];
+        private final float[] pz = new float[QUAD_VERTS];
+        private final float[] us = new float[QUAD_VERTS];
+        private final float[] vs = new float[QUAD_VERTS];
+        private final float[] nx = new float[QUAD_VERTS];
+        private final float[] ny = new float[QUAD_VERTS];
+        private final float[] nz = new float[QUAD_VERTS];
+        private final int[] colors = new int[QUAD_VERTS];
+        private final int[] overlays = new int[QUAD_VERTS];
+        private final int[] lights = new int[QUAD_VERTS];
+        /** 当前 quad 已收集的顶点数(满 4 即判定/发射并归零)。 */
+        private int index;
+        /** 链式写入方式的当前顶点暂存(addVertex → setColor/setUv/setNormal...)。 */
+        private boolean pending;
+        private float curX;
+        private float curY;
+        private float curZ;
+        private float curU;
+        private float curV;
+        private float curNx;
+        private float curNy;
+        private float curNz;
+        private int curColor;
+        private int curOverlay;
+        private int curLight;
+
+        FrontFaceCullConsumer(VertexConsumer delegate, ArmorSealRecorder recorder, boolean gui) {
+            this.delegate = delegate;
+            this.recorder = recorder;
+            this.gui = gui;
+        }
+
+        /** 无记录器的常用构造(鞘翅/投掷物/TaCZ 等;包内类可直接 new)。 */
+        FrontFaceCullConsumer(VertexConsumer delegate, boolean gui) {
+            this(delegate, null, gui);
+        }
+
+        /** 结束收集:提交链式写入的最后一个顶点(不完整 quad 丢弃)。 */
+        void finish() {
+            commitPending();
+            this.index = 0;
+        }
+
+        @Override
+        public VertexConsumer addVertex(float x, float y, float z) {
+            commitPending();
+            this.curX = x;
+            this.curY = y;
+            this.curZ = z;
+            this.pending = true;
+            return this;
+        }
+
+        @Override
+        public void addVertex(float x, float y, float z, int color, float u, float v,
+                              int packedOverlay, int packedLight,
+                              float normalX, float normalY, float normalZ) {
+            commitPending();
+            storeVertex(x, y, z, color, u, v, packedOverlay, packedLight, normalX, normalY, normalZ);
+        }
+
+        @Override
+        public VertexConsumer setColor(int red, int green, int blue, int alpha) {
+            this.curColor = (alpha << 24) | (red << 16) | (green << 8) | blue;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv(float u, float v) {
+            this.curU = u;
+            this.curV = v;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv1(int u, int v) {
+            this.curOverlay = (v << 16) | (u & 0xFFFF);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv2(int u, int v) {
+            this.curLight = (v << 16) | (u & 0xFFFF);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setNormal(float normalX, float normalY, float normalZ) {
+            this.curNx = normalX;
+            this.curNy = normalY;
+            this.curNz = normalZ;
+            return this;
+        }
+
+        /** 把链式写入暂存的顶点落入当前 quad。 */
+        private void commitPending() {
+            if (!this.pending) {
+                return;
+            }
+            this.pending = false;
+            storeVertex(this.curX, this.curY, this.curZ, this.curColor, this.curU, this.curV,
+                    this.curOverlay, this.curLight, this.curNx, this.curNy, this.curNz);
+        }
+
+        /** 记录一个顶点;满 4 个即判定该 quad 并发射/丢弃。 */
+        private void storeVertex(float x, float y, float z, int color, float u, float v,
+                                 int packedOverlay, int packedLight,
+                                 float normalX, float normalY, float normalZ) {
+            int i = this.index;
+            this.px[i] = x;
+            this.py[i] = y;
+            this.pz[i] = z;
+            this.colors[i] = color;
+            this.us[i] = u;
+            this.vs[i] = v;
+            this.overlays[i] = packedOverlay;
+            this.lights[i] = packedLight;
+            this.nx[i] = normalX;
+            this.ny[i] = normalY;
+            this.nz[i] = normalZ;
+            this.index = i + 1;
+            if (this.index == QUAD_VERTS) {
+                flushQuad();
+            }
+        }
+
+        /** 朝相机的壳面发射到主 consumer;背向相机的壳面直接丢弃(不写缓冲)。 */
+        private void flushQuad() {
+            if (isFrontFacing()) {
+                for (int i = 0; i < QUAD_VERTS; i++) {
+                    this.delegate.addVertex(this.px[i], this.py[i], this.pz[i], this.colors[i],
+                            this.us[i], this.vs[i], this.overlays[i], this.lights[i],
+                            this.nx[i], this.ny[i], this.nz[i]);
+                    if (this.recorder != null) {
+                        this.recorder.record(this.px[i], this.py[i], this.pz[i], this.colors[i],
+                                this.us[i], this.vs[i], this.overlays[i], this.lights[i],
+                                this.nx[i], this.ny[i], this.nz[i]);
+                    }
+                }
+            }
+            this.index = 0;
+        }
+
+        /**
+         * 判定当前 quad 是否朝向相机(应发射)。
+         * <p>
+         * 顶点坐标与法线都在渲染空间;判据统一委托 {@link #isFacingCamera}
+         * (世界:面法线 · 面中心 &lt; 0;GUI 正交空间:法线 z &gt; 0)。
+         * 法线缺失时退回顶点绕序叉积求面法线。
+         *
+         * @return true = 朝向相机,应发射
+         */
+        private boolean isFrontFacing() {
+            float cx = (this.px[0] + this.px[1] + this.px[2] + this.px[3]) * 0.25f;
+            float cy = (this.py[0] + this.py[1] + this.py[2] + this.py[3]) * 0.25f;
+            float cz = (this.pz[0] + this.pz[1] + this.pz[2] + this.pz[3]) * 0.25f;
+            float nX = this.nx[0];
+            float nY = this.ny[0];
+            float nZ = this.nz[0];
+            if (nX * nX + nY * nY + nZ * nZ < 1e-12f) {
+                // 法线缺失:用顶点绕序叉积求面法线 (p1-p0) × (p2-p0)
+                float ax = this.px[1] - this.px[0];
+                float ay = this.py[1] - this.py[0];
+                float az = this.pz[1] - this.pz[0];
+                float bx = this.px[2] - this.px[0];
+                float by = this.py[2] - this.py[0];
+                float bz = this.pz[2] - this.pz[0];
+                nX = ay * bz - az * by;
+                nY = az * bx - ax * bz;
+                nZ = ax * by - ay * bx;
+            }
+            return isFacingCamera(nX, nY, nZ, cx, cy, cz, this.gui);
+        }
+    }
+
+    /**
+     * 盔甲描边深度补写顶点记录器(两遍法第二遍的回放源)。
+     * <p>
+     * 第一遍(HEAD,本体前)只写颜色不写深度,顶点同时记到这里;本体渲染过程中
+     * 会把内部薄板接缝全部覆盖掉;第二遍(RETURN)把记录的顶点原样回放给只写深度的
+     * RenderType → 仅给仍可见的外轮廓环补写深度(供水面/云层/光影合成正确遮挡)。
+     * <p>
+     * 单线程渲染路径专用,数组复用扩容,每槽位重置。
+     */
+    private static final class ArmorSealRecorder {
+        /** 每顶点 float 数: x,y,z,u,v,nx,ny,nz。 */
+        private static final int FLOATS_PER_VERT = 8;
+        /** 每顶点 int 数: color, packedOverlay, packedLight。 */
+        private static final int INTS_PER_VERT = 3;
+        /** 顶点浮点属性数组(位置/UV/法线)。 */
+        private float[] floats = new float[FLOATS_PER_VERT * 256];
+        /** 顶点整型属性数组(颜色/叠加/光照)。 */
+        private int[] ints = new int[INTS_PER_VERT * 256];
+        /** 已记录顶点数。 */
+        private int count;
+
+        /** 清空记录(每槽位开始时调用)。 */
+        void reset() {
+            this.count = 0;
+        }
+
+        /** 已记录顶点数。 */
+        int count() {
+            return this.count;
+        }
+
+        /** 记录一个顶点(必要时扩容)。 */
+        void record(float x, float y, float z, int color, float u, float v, int overlay, int light,
+                    float nx, float ny, float nz) {
+            int need = this.count + 1;
+            if (need * FLOATS_PER_VERT > this.floats.length) {
+                grow(need * 2);
+            }
+            int fo = this.count * FLOATS_PER_VERT;
+            int io = this.count * INTS_PER_VERT;
+            this.floats[fo] = x;
+            this.floats[fo + 1] = y;
+            this.floats[fo + 2] = z;
+            this.floats[fo + 3] = u;
+            this.floats[fo + 4] = v;
+            this.floats[fo + 5] = nx;
+            this.floats[fo + 6] = ny;
+            this.floats[fo + 7] = nz;
+            this.ints[io] = color;
+            this.ints[io + 1] = overlay;
+            this.ints[io + 2] = light;
+            this.count = need;
+        }
+
+        /** 扩容到至少 cap 个顶点容量。 */
+        private void grow(int cap) {
+            this.floats = java.util.Arrays.copyOf(this.floats, cap * FLOATS_PER_VERT);
+            this.ints = java.util.Arrays.copyOf(this.ints, cap * INTS_PER_VERT);
+        }
+
+        /** 把记录的顶点回放给目标 consumer。 */
+        void replay(VertexConsumer target) {
+            for (int i = 0; i < this.count; i++) {
+                int fo = i * FLOATS_PER_VERT;
+                int io = i * INTS_PER_VERT;
+                target.addVertex(this.floats[fo], this.floats[fo + 1], this.floats[fo + 2],
+                        this.ints[io], this.floats[fo + 3], this.floats[fo + 4],
+                        this.ints[io + 1], this.ints[io + 2],
+                        this.floats[fo + 5], this.floats[fo + 6], this.floats[fo + 7]);
+            }
+        }
+    }
+
+    /**
      * 描边专用 BufferSource:对 {@link #worldDepthWriteTypes} 中的世界描边 RenderType
      * 返回 {@link DepthPushConsumer}(顶点沿相机视线后推后写深度),其余 RenderType
      * (GUI / 不写深度的回退路径)原样返回。
@@ -968,8 +1304,80 @@ public final class OutlineRenderer {
         @Override
         public VertexConsumer getBuffer(RenderType type) {
             VertexConsumer base = super.getBuffer(type);
-            return this.owner.worldDepthWriteTypes.contains(type)
-                    ? new DepthPushConsumer(base, this.owner) : base;
+            if (this.owner.worldDepthWriteTypes.contains(type)) {
+                base = new DepthPushConsumer(base, this.owner);
+            }
+            if (Config.rainbowModeActive()) {
+                base = new RainbowGradientConsumer(this.owner, base, currentOutlinedItem());
+            }
+            return base;
+        }
+    }
+
+    /**
+     * 虹灯空间渐变顶点色包装(2027-01-01):把顶点色按 uv 对角投影改成空间彩虹色
+     * (与 shader EffectMode=2 同公式),让<b>光影 fallback</b>(原版 shader 只能用
+     * 顶点色)与不支持 EffectMode 的旧覆盖包也能在同一描边上呈现多种颜色。
+     * <p>
+     * 只重写 8 参 {@code addVertex}(描边发射器与原版 {@code ModelPart.Cube.compile}
+     * 都走这条重载);链式写入(addVertex(x,y,z) 后 setColor/setUv)拿不到 uv →
+     * 原样委托。
+     */
+    private static final class RainbowGradientConsumer implements VertexConsumer {
+        private final OutlineRenderer owner;
+        private final VertexConsumer delegate;
+        private final double phase;
+
+        RainbowGradientConsumer(OutlineRenderer owner, VertexConsumer delegate, ResourceLocation itemId) {
+            this.owner = owner;
+            this.delegate = delegate;
+            // 相位在开批时算一次(含时间×物品速度 + 物品相位 + 缓动),逐顶点只查表
+            this.phase = ColorResolver.rainbowPhaseAt(itemId, rainbowTimeMs);
+        }
+
+        @Override
+        public VertexConsumer addVertex(float x, float y, float z) {
+            return this.delegate.addVertex(x, y, z);
+        }
+
+        @Override
+        public void addVertex(float x, float y, float z, int color, float u, float v,
+                              int packedOverlay, int packedLight,
+                              float normalX, float normalY, float normalZ) {
+            double hue = this.phase + ColorResolver.rainbowSpatialOffset(u, v);
+            int rainbow = (color & 0xFF000000) | (ColorResolver.rainbowColorAtPhase(hue) & 0xFFFFFF);
+            this.delegate.addVertex(x, y, z, this.owner.glowTinted(rainbow), u, v,
+                    packedOverlay, packedLight, normalX, normalY, normalZ);
+        }
+
+        @Override
+        public VertexConsumer setColor(int red, int green, int blue, int alpha) {
+            this.delegate.setColor(red, green, blue, alpha);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv(float u, float v) {
+            this.delegate.setUv(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv1(int u, int v) {
+            this.delegate.setUv1(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv2(int u, int v) {
+            this.delegate.setUv2(u, v);
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setNormal(float normalX, float normalY, float normalZ) {
+            this.delegate.setNormal(normalX, normalY, normalZ);
+            return this;
         }
     }
 
@@ -1002,6 +1410,7 @@ public final class OutlineRenderer {
                     ? shader.getUniform("EffectColor" + i) : null;
         }
         this.effectParamsUniform = shader != null ? shader.getUniform("EffectParams") : null;
+        this.rainbowParamsUniform = shader != null ? shader.getUniform("RainbowParams") : null;
 
         // 资源重载(F3+T 触发 RegisterShadersEvent)时,TextureManager 已销毁全部注册纹理,
         // 全部缓存(形状纹理/亮度/RenderType/近似模型)一并失效 → 清空以便按需重建
@@ -1091,6 +1500,14 @@ public final class OutlineRenderer {
         this.worldEmissiveGlowRenderTypes.clear();
         this.armorRenderTypes.clear();
         this.armorGuiRenderTypes.clear();
+        this.armorFallbackColorTypes.clear();
+        this.armorFallbackColorGlowTypes.clear();
+        this.armorDepthRenderTypes.clear();
+        this.armorFallbackDepthTypes.clear();
+        this.armorSealRecorder.reset();
+        this.armorSealRenderType = null;
+        this.armorSealPending = false;
+        this.armorSealDepthPush = DEFAULT_WORLD_DEPTH_PUSH;
         this.geoRenderTypes.clear();
         this.geoGuiRenderTypes.clear();
         this.guiShapeRenderTypes.clear();
@@ -1133,6 +1550,59 @@ public final class OutlineRenderer {
     }
 
     /**
+     * 重置盔甲描边两遍法状态(每个 renderArmorPiece 入口最开头调用)。
+     * <p>
+     * 防止上一次调用异常中途退出(没跑到 RETURN)时残留的顶点记录或待补写标记
+     * 被下一次入口误用。
+     */
+    public void cancelArmorSeal() {
+        this.armorSealPending = false;
+        this.armorSealRenderType = null;
+        this.armorSealDepthPush = DEFAULT_WORLD_DEPTH_PUSH;
+        this.armorSealRecorder.reset();
+    }
+
+    /**
+     * 盔甲描边第二遍:只写深度(本体渲染完成后调用)。
+     * <p>
+     * 第一遍(HEAD,本体前)只写颜色不写深度,本体后画会直接覆盖内部薄板接缝。
+     * ⚠️ 本体顶点在实体共享缓冲里是<b>延迟 flush</b> 的:不先把本体 flush 出来,
+     * 第二遍写的深度会与共面薄板本体 z-fighting/挡本体(2027-01-02 远处整盔甲
+     * 冒方格回归)→ 先用 {@code endLastBatch()} 把本体真正上屏,再回放记录的壳
+     * 顶点到只写深度 RenderType(带第一遍抬高的视线后推,避免与共面本体抢深度)。
+     *
+     * @param buffers 本体实体渲染的 MultiBufferSource(通常是共享 BufferSource)
+     */
+    public void sealArmorOutlineDepth(MultiBufferSource buffers) {
+        if (!this.armorSealPending) {
+            return;
+        }
+        this.armorSealPending = false;
+        RenderType type = this.armorSealRenderType;
+        this.armorSealRenderType = null;
+        if (type == null || this.armorSealRecorder.count() == 0 || this.outlineShader == null) {
+            this.armorSealRecorder.reset();
+            return;
+        }
+        try {
+            if (!(buffers instanceof MultiBufferSource.BufferSource buffered)) {
+                // 特殊包装缓冲无法主动 flush 本体 → 放弃深度补写;本体稍后仍会覆盖第一遍颜色
+                return;
+            }
+            buffered.endLastBatch();
+            setOutlineAlphaBoost(2.0f);
+            // setOutlineAlphaBoost 会把后推量重置为默认值;沿用第一遍壳位移抬高的量
+            this.worldDepthPush = Math.max(DEFAULT_WORLD_DEPTH_PUSH, this.armorSealDepthPush);
+            this.armorSealRecorder.replay(this.outlineBuffers.getBuffer(type));
+        } catch (Throwable t) {
+            logOutlineFailure("armor-seal", "", t);
+        } finally {
+            this.armorSealRecorder.reset();
+            flushOutlineBatch();
+        }
+    }
+
+    /**
      * 设置描边 alpha 强化倍率(OutlineAlphaBoost uniform)。
      * <p>
      * 描边画的是物品贴图的 alpha 遮罩,贴图边缘自带抗锯齿渐变(alpha&lt;1);
@@ -1140,6 +1610,7 @@ public final class OutlineRenderer {
      * GUI 传 1.0(保持原样),手持传 2.0。
      */
     void setOutlineAlphaBoost(float boost) {
+        rainbowTimeMs = System.currentTimeMillis();
         ShaderInstance shader = this.outlineShader;
         if (shader == null) {
             return;
@@ -1176,6 +1647,17 @@ public final class OutlineRenderer {
      */
     private void setEffectUniforms() {
         if (this.effectModeUniform == null) {
+            return;
+        }
+        if (Config.rainbowModeActive()) {
+            // 极光虹灯(EffectMode=2):shader 程序化时空彩虹(空间渐变 + 流动);
+            // 相位含每物品速度/相位(同屏错落),顶点色 rgb 被 shader 忽略、只留 alpha。
+            this.effectModeUniform.set(2);
+            Uniform rainbow = this.rainbowParamsUniform;
+            if (rainbow != null) {
+                rainbow.set(ColorResolver.rainbowPhaseAt(currentOutlinedItem()),
+                        ColorResolver.RAINBOW_SPREAD, 0f, 0f);
+            }
             return;
         }
         OutlineEffect effect = OutlineEffectConverter.current();
@@ -1561,6 +2043,8 @@ public final class OutlineRenderer {
                                           int packedColor, float offset, int[] quadIndices) {
         Matrix4f poseMatrix = pose.last().pose();
         Vector3f tmp = new Vector3f(); // 复用,避免每顶点分配
+        Vector3f tmpN = new Vector3f(); // 复用:渲染空间面法线
+        boolean gui = isInGuiRender();
         // 深度后推量必须 > 外扩壳朝相机的最大位移(本方法沿法线外移 offset)
         raiseWorldDepthPush(offset + NORMAL_EPSILON + 0.01f);
         // ε 推挤(见 NORMAL_EPSILON):正常外扩之外额外沿法线推 1e-4,描边面与本体
@@ -1572,7 +2056,22 @@ public final class OutlineRenderer {
         for (int k = 0; k < count; k++) {
             int qi = quadIndices == null ? k : quadIndices[k];
             Vec3i n = quadNormals.get(qi);
-            for (ExpandVertex v : quadVertices.get(qi)) {
+            ExpandVertex[] verts = quadVertices.get(qi);
+            // 3D 描边壳面剔除:面法线经法线矩阵变换到渲染空间,面中心取外扩后 4 顶点均值
+            pose.last().transformNormal(n.getX(), n.getY(), n.getZ(), tmpN);
+            float cx = 0f, cy = 0f, cz = 0f;
+            for (ExpandVertex v : verts) {
+                Vector3f p = poseMatrix.transformPosition(
+                        v.x() + v.nx() * off, v.y() + v.ny() * off, v.z() + v.nz() * off, tmp);
+                cx += p.x();
+                cy += p.y();
+                cz += p.z();
+            }
+            float inv = verts.length > 0 ? 1.0f / verts.length : 0f;
+            if (!isFacingCamera(tmpN.x(), tmpN.y(), tmpN.z(), cx * inv, cy * inv, cz * inv, gui)) {
+                continue;
+            }
+            for (ExpandVertex v : verts) {
                 Vector3f p = poseMatrix.transformPosition(
                         v.x() + v.nx() * off, v.y() + v.ny() * off, v.z() + v.nz() * off, tmp);
                 consumer.addVertex(p.x(), p.y(), p.z(), packedColor, v.u(), v.v(),
@@ -1732,7 +2231,7 @@ public final class OutlineRenderer {
                 continue;
             }
             VertexConsumer consumer = outlineBuffers.getBuffer(worldEmissiveOutlineRenderType(shapeTex));
-            renderVertexNormalExpand(geo, pose, consumer, 0xFFFFFFFF, offset, quadIndices);
+            renderVertexNormalExpand(geo, pose, consumer, glowTinted(0xFFFFFFFF), offset, quadIndices);
         }
         outlineBuffers.endBatch();
     }
@@ -1767,7 +2266,7 @@ public final class OutlineRenderer {
         // 压暗会让色环整体发灰(虹灯观感变暗浊,2026-12-13 回归修复)。
         boolean animated = isAnimatedColor(currentOutlinedItem());
         boolean vivid = animated || OutlineEffectConverter.starfieldActive(currentOutlinedItem());
-        int tintColor = vivid ? packedColor : darkenByLuma(packedColor, geo.luma);
+        int tintColor = glowTinted(vivid ? packedColor : darkenByLuma(packedColor, geo.luma));
         int grouped = 0;
         for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : geo.bySprite.entrySet()) {
             int[] quadIndices = geo.spriteQuadIndices.get(entry.getKey());
@@ -2045,6 +2544,35 @@ public final class OutlineRenderer {
     }
 
     /**
+     * 光影兼容（emissive）世界描边通道的发光强度调制：把描边顶点色 RGB 乘以
+     * {@link Config#OUTLINE_GLOW_STRENGTH}（alpha 不变 → 色相、透明度不变）。
+     * <p>
+     * 仅光影兼容的世界自发光通道生效（{@link #needVanillaShaderFallback()} 且
+     * {@link Config#IRIS_EMISSIVE_FALLBACK} 开启，非 GUI）：Iris 把 emissive 通道映射到
+     * 光影包的发光程序，光影包按像素亮度叠加泛光/曝光 → 亮色描边在明亮场景过曝，
+     * 调低系数即等比压暗发光。GUI（屏幕空间不经光影）与无光影的自定义 shader 路径原样返回。
+     * <p>
+     * ⚠️ 只调<b>顶点色</b>，不改烘进形状纹理的颜色（ShapeKey 与发光强度无关 →
+     * 拖动滑条即时生效、不重烘纹理）。
+     *
+     * @param argb 描边顶点色（ARGB）
+     * @return 调制后的 ARGB；强度 1.0 或非光影 emissive 通道原样返回
+     */
+    int glowTinted(int argb) {
+        float strength = (float) (double) Config.OUTLINE_GLOW_STRENGTH.get();
+        if (strength >= 0.999f) {
+            return argb; // 默认 1.0：快速路径，不触发光影检测
+        }
+        if (!Config.IRIS_EMISSIVE_FALLBACK.get() || !needVanillaShaderFallback()) {
+            return argb;
+        }
+        int r = Math.round(((argb >> 16) & 0xFF) * strength);
+        int g = Math.round(((argb >> 8) & 0xFF) * strength);
+        int b = Math.round((argb & 0xFF) * strength);
+        return (argb & 0xFF000000) | (r << 16) | (g << 8) | b;
+    }
+
+    /**
      * 判断模型是否全部 quad 都使用 {@code minecraft:block/stone} 精灵 ——
      * 即 {@link #shieldModel} / {@link #tridentModel} 自建的近似盒模型。
      * <p>
@@ -2178,7 +2706,8 @@ public final class OutlineRenderer {
                 && !ColorResolver.isSolidOutline(currentOutlinedItem()) && !animated;
         // 形状纹理烘了描边色(纯色)或边缘色场(混色) → 自定义 shader 必须混入 texel.rgb
         setOutlineBlend(1.0f);
-        int vertexColor = animated ? color : 0xFFFFFFFF;
+        // 光影 fallback：顶点色再乘发光强度（纹理烘色不变，滑条即时生效）
+        int vertexColor = glowTinted(animated ? color : 0xFFFFFFFF);
         int starFrame = animated ? -1 : OutlineEffectConverter.starfieldFrameFor(currentOutlinedItem());
         Vector3f tmp = new Vector3f();
         for (Map.Entry<TextureAtlasSprite, List<BakedQuad>> entry : geo.bySprite.entrySet()) {
@@ -2489,7 +3018,8 @@ public final class OutlineRenderer {
         // 注意:本归一化必须与 shapeTextureForLocation 的外层键同一口径,否则外层缓存永命中不了。
         reduce = reduce && rgb != 0xFFFFFF;
         // 量化读取(2026-12-06 滑条化):mixQ=0 时等价纯色路径(与 mix=false 同缓存语义);
-        // 硬切路径(binaryAlpha)的 alpha 先于渐隐短路,不透明度不入键(opacityQ=0 哨兵)。
+        // opacityQ=0 = 实心(非半透明包,贴图原 alpha)或硬切(alpha 先二值化,不消费不透明度),
+        // 两者靠 ShapeKey 的 binaryAlpha 维区分。
         int mixQ = mix ? mixStrengthQuantized() : 0;
         int opacityQ = binaryAlpha ? 0 : opacityQuantized();
         ShapeKey key = new ShapeKey(source, rgb, reduce, mixQ, frame, binaryAlpha, opacityQ, starfieldFrame, upscale);
@@ -2507,7 +3037,7 @@ public final class OutlineRenderer {
         float mixRange = Math.max(1.5f, Math.max(w, h) / 8f);
         int[] nearestEdge = mix ? new int[w * h] : null;
         float[] distanceField = mix ? computeEdgeField(src, w, h, nearestEdge)[0] : null;
-        float[] fadeField = !binaryAlpha ? computeInteriorEdgeField(src, w, h) : null;
+        float[] fadeField = !binaryAlpha && opacityQ > 0 ? computeInteriorEdgeField(src, w, h) : null;
         // 关闭混色时描边为纯色，emissive 全亮下亮色会过曝刺眼 → 按源贴图平均感知亮度
         // 压暗（色相不变）；亮度按 source 缓存，同一贴图不同描边色不重复遍历。
         float scale = reduce ? exposureScale(lumaOf(source, src)) : 1.0f;
@@ -2545,12 +3075,12 @@ public final class OutlineRenderer {
      * @param rgb            描边色 RGB(烘白路径为 0xFFFFFF)
      * @param colorScale     纯色描边的曝光系数(1 = 不压暗)
      * @param mixScale       色相混合强度(0 = 纯色)
-     * @param opacityInner   「描边不透明度」内缘系数(0..1)
+     * @param opacityInner   「描边不透明度」外沿系数(0.1..1;0 = 实心,不渐隐)
      * @param mixRange       距离场影响半径(像素;混合衰减与渐隐共用)
      * @param binaryAlpha    true = alpha 二值化(展示框硬切)
      * @param starfieldFrame 星空亮度图帧号(-1 = 非星空)
      * @param distanceField  混色距离场（computeEdgeField；null = 不混色）
-     * @param fadeField      alpha 渐隐距离场（computeInteriorEdgeField；null = 硬切路径）
+     * @param fadeField      alpha 渐隐距离场（computeInteriorEdgeField；null = 硬切或实心路径）
      * @param nearestEdge    最近轮廓像素索引（null = 不做色相投影）
      */
     private record ShapeTexSpec(int rgb, float colorScale, float mixScale, float opacityInner,
@@ -2593,7 +3123,7 @@ public final class OutlineRenderer {
                 // 在 Iris 下不可见 → a>0 顶满,视觉等效硬切(与 fsh 的 a>0.05 切法一致)。
                 if (spec.binaryAlpha()) {
                     a = a >= BINARY_ALPHA_MIN ? 0xFF : 0;
-                } else if (a > 0 && fadeField != null) {
+                } else if (a > 0 && fadeField != null && spec.opacityInner() > 0f) {
                     // 整体半透明 + 外缘渐隐（2026-12-05 用户决策）：轮廓边缘 = 滑条%,
                     // 向物品内部渐隐到 滑条%×0.4（fadeField：轮廓边缘=0，向内递增）。
                     float fade = Math.min(1f, fadeDist / spec.mixRange());
@@ -2681,11 +3211,27 @@ public final class OutlineRenderer {
     }
 
     /**
-     * 「描边不透明度」配置的量化读取(1..10,10% 一档):数值 = 内缘不透明度,
-     * 外缘 = 值 × 0.4(默认 50 → 内缘 0.5/外缘 0.2,与 v0.3.1 渐隐常量逐值等价)。
+     * 当前描边是否使用半透明渐隐风格(内置轮廓包「半透明轮廓」)。
+     * 预览窗口内以 PREVIEW_TRANSLUCENT 覆盖(预览未选中的半透明包也能看到真实观感)。
+     *
+     * @return true = 描边走半透明渐隐烘焙
+     */
+    private static boolean translucentStyleActive() {
+        Boolean preview = PREVIEW_TRANSLUCENT.get();
+        return preview != null ? preview : Config.translucentModeActive();
+    }
+
+    /**
+     * 「描边不透明度」的量化读取(0..10,10% 一档):仅当半透明渐隐风格生效
+     * (内置轮廓包「半透明轮廓」)时返回 1..10(数值 = 剪影外沿不透明度,向物品内侧
+     * 渐隐到 值 × 0.4;默认 50 → 外沿 0.5/内侧 0.2,与 1.0.1 渐隐常量逐值等价);
+     * 0 = 实心风格(不乘系数不渐隐,alpha = 贴图原值,同 0.3.0 观感)。
      * 硬切路径(binaryAlpha)不消费本值(alpha 在烘培中先于渐隐短路)。
      */
     private static int opacityQuantized() {
+        if (!translucentStyleActive()) {
+            return 0;
+        }
         float pct = Config.OUTLINE_OPACITY.get().floatValue();
         return Math.round(Math.max(10f, Math.min(100f, pct)) / 10f);
     }
@@ -3914,9 +4460,50 @@ public final class OutlineRenderer {
         }
         // 盔甲在场景背景下,描边需实心
         setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        // 顶点色乘光影发光强度（烘焙形状纹理用的 color 不变）
+        int packedColor = glowTinted(0xFF000000 | (color & 0xFFFFFF));
 
         // 复刻 HumanoidArmorLayer.setPartVisibility:只渲染该槽位部件
+        setArmorSlotVisible(model, slot);
+
+        float scale = 1.0f + thickness * THICKNESS_SCALE * ARMOR_INFLATE_PER_THICKNESS;
+        ArmorSample sample = resolveArmorOutlineSample(texture, color);
+        // 世界描边两遍法(2027-01-02):第一遍只写颜色不写深度 → 本体后画覆盖所有内部
+        // 薄板接缝(3D Armor 等由大量零厚度薄板拼成的模型,逐薄板壳的细边不再成网格);
+        // 第二遍由 mixin RETURN 调 sealArmorOutlineDepth 只写深度,供水面/云层/光影
+        // 合成正确遮挡。旧轮廓包 shader 无 OutlineDepthWrite(无 alpha 丢弃)时退回单遍。
+        boolean twoPass = !isInGuiRender()
+                && (sample.fallback() || this.outlineDepthWriteUniform != null);
+        RenderType colorRt;
+        ArmorSealRecorder recorder = null;
+        if (twoPass) {
+            this.armorSealRenderType = armorDepthPassRenderType(sample);
+            colorRt = armorColorPassRenderType(sample);
+            recorder = this.armorSealRecorder;
+            recorder.reset();
+        } else {
+            colorRt = armorOutlineRenderType(texture, color);
+        }
+        VertexConsumer base = outlineBuffers.getBuffer(colorRt);
+        // 3D 描边壳面剔除(2027-01-02):只发射朝向相机的壳面(背面与内部面丢弃);
+        // 世界按相机空间判据、GUI 预览按正交空间判据,统一走 FrontFaceCullConsumer。
+        FrontFaceCullConsumer cull = new FrontFaceCullConsumer(base, recorder, isInGuiRender());
+        renderArmorShells(pose, model, cull, packedColor, scale);
+        cull.finish();
+        if (twoPass && recorder.count() > 0) {
+            this.armorSealDepthPush = Math.max(DEFAULT_WORLD_DEPTH_PUSH, this.worldDepthPush);
+            this.armorSealPending = true;
+        }
+        outlineBuffers.endBatch();
+    }
+
+    /**
+     * 复刻 {@code HumanoidArmorLayer.setPartVisibility}:只显示该装备槽对应的盔甲部件。
+     *
+     * @param model 盔甲模型
+     * @param slot  装备槽
+     */
+    private static void setArmorSlotVisible(HumanoidModel<?> model, EquipmentSlot slot) {
         model.setAllVisible(false);
         switch (slot) {
             case HEAD:
@@ -3937,19 +4524,29 @@ public final class OutlineRenderer {
                 model.rightLeg.visible = true;
                 model.leftLeg.visible = true;
                 break;
+            default:
+                break;
         }
+    }
 
-        float scale = 1.0f + thickness * THICKNESS_SCALE * ARMOR_INFLATE_PER_THICKNESS;
-        VertexConsumer consumer = outlineBuffers.getBuffer(armorOutlineRenderType(texture, color));
+    /**
+     * 渲染该盔甲槽位全部部件的描边壳(7 个标准 HumanoidModel 部件)。
+     *
+     * @param pose        实体渲染 PoseStack(已含实体变换)
+     * @param model       盔甲模型
+     * @param consumer    顶点写入目标
+     * @param packedColor 描边色(ABGR 打包)
+     * @param scale       基础放大系数
+     */
+    private void renderArmorShells(PoseStack pose, HumanoidModel<?> model, VertexConsumer consumer,
+                                   int packedColor, float scale) {
         // 逐部件绕各自包围盒中心放大:每个 3D 盒子(头/身/臂/腿)独立膨胀,
         // 位移 = (scale-1)×盒半对角线 → 各部件描边均匀。整体绕人形中心放大会让
         // 头/手/脚等离中心远的部件描边异常粗、躯干处薄,且整块实心壳臃肿。
         // 用 part.visit 遍历:自动处理部件间的父子变换(如 head→hat)。
+        boolean uniform = Config.ARMOR_UNIFORM_EXPAND.get();
         pose.pushPose();
         try {
-            // uniform = 盔甲描边启用固定厚度(Config.ARMOR_UNIFORM_EXPAND);
-            // 鞘翅/投掷物等走本方法时传 false,保持原视觉(向后兼容)
-            boolean uniform = Config.ARMOR_UNIFORM_EXPAND.get();
             renderPartInflated(pose, model.head, consumer, packedColor, scale, uniform, ARMOR_REF_DIAG);
             renderPartInflated(pose, model.hat, consumer, packedColor, scale, uniform, ARMOR_REF_DIAG);
             renderPartInflated(pose, model.body, consumer, packedColor, scale, uniform, ARMOR_REF_DIAG);
@@ -3960,7 +4557,6 @@ public final class OutlineRenderer {
         } finally {
             pose.popPose();
         }
-        outlineBuffers.endBatch();
     }
 
     /**
@@ -4266,18 +4862,21 @@ public final class OutlineRenderer {
             return;
         }
         setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = glowTinted(0xFF000000 | (color & 0xFFFFFF));
         float scale = 1.0f + thickness * THICKNESS_SCALE * inflatePerThick;
         RenderType diagRt = armorOutlineRenderType(texture, color);
-        VertexConsumer consumer = outlineBuffers.getBuffer(diagRt);
+        VertexConsumer base = outlineBuffers.getBuffer(diagRt);
+        // 3D 描边壳面剔除:逐 cube 放大壳(cube.compile 提供渲染空间法线)只留朝相机面。
+        FrontFaceCullConsumer cull = new FrontFaceCullConsumer(base, isInGuiRender());
         pose.pushPose();
         try {
             for (ModelPart part : models) {
-                renderPartInflated(pose, part, consumer, packedColor, scale, uniform, refDiag);
+                renderPartInflated(pose, part, cull, packedColor, scale, uniform, refDiag);
             }
         } finally {
             pose.popPose();
         }
+        cull.finish();
         outlineBuffers.endBatch();
     }
 
@@ -4304,7 +4903,27 @@ public final class OutlineRenderer {
      * @param texture 盔甲/鞘翅/投掷物基础纹理(原纹理)
      * @param color   描边 ARGB(混色关时用于烘焙形状纹理)
      */
+    /** 盔甲描边采样源解析结果。 */
+    private record ArmorSample(ResourceLocation texture, boolean fallback) {
+    }
+
     RenderType armorOutlineRenderType(ResourceLocation texture, int color) {
+        ArmorSample sample = resolveArmorOutlineSample(texture, color);
+        if (sample.fallback()) {
+            return worldEmissiveOutlineRenderType(sample.texture());
+        }
+        boolean worldDepth = !isInGuiRender() && this.outlineDepthWriteUniform != null;
+        return armorShaderRenderType(sample.texture(), worldDepth);
+    }
+
+    /**
+     * 解析盔甲描边最终采样源(单点口径,所有盔甲描边模式共用)。
+     *
+     * @param texture 盔甲/鞘翅/投掷物基础纹理(原纹理)
+     * @param color   描边 ARGB(混色关时用于烘焙形状纹理)
+     * @return 采样结果(最终采样纹理 + 是否光影 fallback 通道)
+     */
+    private ArmorSample resolveArmorOutlineSample(ResourceLocation texture, int color) {
         // ⚠️ 全透明纹理回退(2026-08-31 Spore 盔甲"无描边"根因):真菌感染(Spore)的
         // SporeBaseArmor.getArmorTexture 恒返回 spore:textures/entity/empty.png(全透明
         // 32×32),原版 HumanoidArmorLayer 用它渲染(隐形),Spore 玩家盔甲本体实际由
@@ -4325,7 +4944,7 @@ public final class OutlineRenderer {
             if (mixStrengthQuantized() > 0 && OutlinePackMeta.armorPixelColorGlint()
                     && !ColorResolver.isSolidOutline(currentOutlinedItem())
                     && !isAnimatedColor(currentOutlinedItem())) {
-                return worldEmissiveOutlineRenderType(animatedSampleTexture(texture));
+                return new ArmorSample(animatedSampleTexture(texture), true);
             }
             // 混色关:优先采样"描边色形状纹理"(保留原纹理 alpha 遮罩形状,纯描边色)。
             // 动画色物品(fallbackCycle/逐物品 cycle/虹灯):烘焙色入 ShapeKey 缓存键,
@@ -4346,7 +4965,7 @@ public final class OutlineRenderer {
                     starfield || animated ? 0xFFFFFFFF : color,
                     starfield ? Starfield.frame(System.currentTimeMillis()) : -1, false);
             if (shapeTex != null) {
-                return worldEmissiveOutlineRenderType(shapeTex);
+                return new ArmorSample(shapeTex, true);
             }
             // ⚠️ 读取失败降级(2026-10-10 Hazen 平面描边根因):禁止退 WHITE_TEXTURE ——
             // alpha 全 1 会让放大壳整体不透明 = 实心平面("方形背景"事故,铁律 6.9 捕获
@@ -4355,7 +4974,7 @@ public final class OutlineRenderer {
             // 形状仍由真实贴图 alpha 决定;颜色退化为混色(内置 emissive shader 无法
             // 屏蔽 texel.rgb,纯色语义仅在 CPU 形状纹理可用时保证)。失败原因已经
             // readTextureFrame 节流留痕,根因修复后自动回到纯色形状纹理路径。
-            return worldEmissiveOutlineRenderType(animatedSampleTexture(texture));
+            return new ArmorSample(animatedSampleTexture(texture), true);
         }
         // 自定义 shader:原纹理 + 描边 shader(alpha boost)。
         // ⚠️ 不开光影强制纯色(2026-10-02 用户决策,覆盖全部算法):blend 恒 0,
@@ -4363,9 +4982,18 @@ public final class OutlineRenderer {
         // 兼容模式</b>依据 ARMOR_PIXEL_COLOR_GLINT 配置(见上方 fallback 分支)。
         setOutlineBlend(0.0f);
         // BUG1(2026-09-25):自定义 shader 的 GPU 采样同样统一换首帧烘焙纹理(同上)
-        texture = animatedSampleTexture(texture);
-        // 2026-12-19:世界描边写深度 + 视线后推(GUI preview 保持 COLOR_WRITE)。
-        boolean worldDepth = !isInGuiRender() && this.outlineDepthWriteUniform != null;
+        return new ArmorSample(animatedSampleTexture(texture), false);
+    }
+
+    /**
+     * 盔甲自定义 outline 着色器 RenderType(按采样纹理缓存)。
+     *
+     * @param texture    采样纹理
+     * @param worldDepth true = 世界单遍版(COLOR_DEPTH_WRITE + 登记深度后推);
+     *                   false = 只写颜色版(GUI 预览与两遍法第一遍共用)
+     * @return RenderType
+     */
+    private RenderType armorShaderRenderType(ResourceLocation texture, boolean worldDepth) {
         Map<ResourceLocation, RenderType> cache = worldDepth
                 ? this.armorRenderTypes : this.armorGuiRenderTypes;
         RenderType type = cache.get(texture);
@@ -4386,6 +5014,113 @@ public final class OutlineRenderer {
                 this.worldDepthWriteTypes.add(type);
             }
             cache.put(texture, type);
+        }
+        return type;
+    }
+
+    /**
+     * 两遍法第一遍:只写颜色(不写深度)的盔甲世界描边 RenderType。
+     *
+     * @param sample 采样结果
+     * @return COLOR_WRITE RenderType
+     */
+    private RenderType armorColorPassRenderType(ArmorSample sample) {
+        if (sample.fallback()) {
+            return worldEmissiveColorOnlyRenderType(sample.texture());
+        }
+        return armorShaderRenderType(sample.texture(), false);
+    }
+
+    /**
+     * 两遍法第二遍:只写深度的盔甲世界描边 RenderType。
+     *
+     * @param sample 采样结果
+     * @return DEPTH_WRITE RenderType
+     */
+    private RenderType armorDepthPassRenderType(ArmorSample sample) {
+        if (sample.fallback()) {
+            return worldEmissiveDepthOnlyRenderType(sample.texture());
+        }
+        RenderType type = this.armorDepthRenderTypes.get(sample.texture());
+        if (type == null) {
+            type = RenderType.create("enchanted_outlines_armor_depth_only",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(new RenderStateShard.ShaderStateShard(() -> this.activeGuiShader()))
+                            .setTextureState(new RenderStateShard.TextureStateShard(sample.texture(), false, false))
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(RenderStateShard.DEPTH_WRITE)
+                            .setLightmapState(RenderStateShard.NO_LIGHTMAP)
+                            .createCompositeState(false));
+            // 登记入世界深度后推集合:第二遍回放时经 DepthPushConsumer 沿视线后推,
+            // 避免与共面薄板本体 z-fighting(深度推到本体后方,本体 flush 后稳胜)。
+            this.worldDepthWriteTypes.add(type);
+            this.armorDepthRenderTypes.put(sample.texture(), type);
+        }
+        return type;
+    }
+
+    /**
+     * 光影 fallback:两遍法第一遍(只写颜色,不写深度)世界描边 RenderType。
+     *
+     * @param texture 采样纹理
+     * @return COLOR_WRITE RenderType(不入 worldDepthWriteTypes)
+     */
+    private RenderType worldEmissiveColorOnlyRenderType(ResourceLocation texture) {
+        boolean emissive = Config.IRIS_EMISSIVE_FALLBACK.get();
+        Map<ResourceLocation, RenderType> cache = emissive
+                ? this.armorFallbackColorGlowTypes : this.armorFallbackColorTypes;
+        RenderType type = cache.get(texture);
+        if (type == null) {
+            type = RenderType.create(emissive
+                            ? "enchanted_outlines_world_armor_color_glow"
+                            : "enchanted_outlines_world_armor_color",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(emissive
+                                    ? RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_EMISSIVE_SHADER
+                                    : RenderStateShard.RENDERTYPE_ENTITY_TRANSLUCENT_SHADER)
+                            .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
+                            .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                            .setLightmapState(RenderStateShard.LIGHTMAP)
+                            .setOverlayState(RenderStateShard.OVERLAY)
+                            .createCompositeState(false));
+            cache.put(texture, type);
+        }
+        return type;
+    }
+
+    /**
+     * 光影 fallback:两遍法第二遍(只写深度)世界描边 RenderType。
+     * <p>
+     * 用原版 cutout 实体程序(alpha 测试丢弃透明像素 → 透明区域不写脏深度)。
+     *
+     * @param texture 采样纹理
+     * @return DEPTH_WRITE RenderType(不入 worldDepthWriteTypes)
+     */
+    private RenderType worldEmissiveDepthOnlyRenderType(ResourceLocation texture) {
+        RenderType type = this.armorFallbackDepthTypes.get(texture);
+        if (type == null) {
+            type = RenderType.create("enchanted_outlines_world_armor_depth_only",
+                    DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1024, false, false,
+                    RenderType.CompositeState.builder()
+                            .setShaderState(RenderStateShard.RENDERTYPE_ENTITY_CUTOUT_NO_CULL_SHADER)
+                            .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
+                            .setTransparencyState(RenderStateShard.NO_TRANSPARENCY)
+                            .setCullState(RenderStateShard.NO_CULL)
+                            .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                            .setWriteMaskState(RenderStateShard.DEPTH_WRITE)
+                            .setLightmapState(RenderStateShard.LIGHTMAP)
+                            .setOverlayState(RenderStateShard.OVERLAY)
+                            .createCompositeState(false));
+            // 同自定义 shader 深度版:登记入世界深度后推集合(避免与共面本体抢深度)。
+            this.worldDepthWriteTypes.add(type);
+            this.armorFallbackDepthTypes.put(texture, type);
         }
         return type;
     }

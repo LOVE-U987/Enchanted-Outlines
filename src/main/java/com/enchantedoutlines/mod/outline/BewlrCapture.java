@@ -783,7 +783,7 @@ final class BewlrCapture {
             return Boolean.FALSE;
         }
         renderer.setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         // v2.1 平坦几何检测(2026-10-11 方案 C 修订):单薄一轴(厚度 < 2% 最大跨度)
         // <b>或</b>全部 quad 法线平行于同一轴(平面贴片,可带手柄/双面微厚度)→
         // 面内 8 方向偏移 + 贴图形状;立体几何 → 顶点法线平均外扩(原逻辑)。
@@ -862,11 +862,16 @@ final class BewlrCapture {
             Map<OutlineRenderer.Position, Vector3f> normals = aggregateNormals(verts);
             VertexConsumer consumer = renderer.outlineBuffers
                     .getBuffer(renderer.geoOutlineRenderType(color));
+            boolean gui = OutlineRenderer.isInGuiRender();
+            Vector3f tmpN = new Vector3f(); // 复用:渲染空间面法线
             for (int q = 0; q < quads; q++) {
                 if (zeroThickness[q] || overlayDup[q]) {
                     continue; // 零厚度贴片/跨层叠绘副本不进立体壳(法线外扩 = 方形环绕)
                 }
                 int b = q * 12;
+                if (!solidQuadFacing(pose, verts, b, normals, offsetLocal, gui, tmp, tmpN)) {
+                    continue; // 3D 描边壳面剔除:背向相机/朝内的面不发射
+                }
                 for (int v = 0; v < 4; v++) {
                     int i = b + v * 3;
                     Vector3f dir = normals.get(new OutlineRenderer.Position(verts[i], verts[i + 1], verts[i + 2]));
@@ -1235,7 +1240,7 @@ final class BewlrCapture {
             }
         }
         renderer.setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         VertexConsumer consumer = renderer.outlineBuffers.getBuffer(renderer.geoOutlineRenderType(color));
         // CaptureSource 只接受 QUADS 流且每 consumer 写满整 quad → 长度必为 12 的倍数;
         // 尾数不足一个 quad 时丢弃(防御)。
@@ -1277,6 +1282,62 @@ final class BewlrCapture {
      * @param verts 捕获顶点流(xyz 交错,长度为 12 的倍数)
      * @return 顶点位置 key → 归一化平均法线
      */
+    /**
+     * BEWLR 捕获 v2 立体 quad 的朝向判定(3D 描边壳面剔除)。
+     * <p>
+     * 前 3 顶点叉积得模型空间几何法线(与 {@link #aggregateNormals} 同向),用 4 个角点聚合
+     * 外法线之和在模型空间定向(防绕序反向的渲染器);再经法线矩阵变换为渲染空间法线;
+     * 面中心 = 外扩后 4 顶点变换均值;统一委托 {@link OutlineRenderer#isFacingCamera}。
+     *
+     * @param pose        pose(渲染空间)
+     * @param verts       捕获顶点流(xyz 交错)
+     * @param base        该 quad 起点下标
+     * @param normals     共享顶点聚合外法线(模型空间)
+     * @param offsetLocal 外扩距离
+     * @param gui         true = GUI 正交空间
+     * @param tmp         复用:变换后位置
+     * @param tmpN        复用:渲染空间法线
+     * @return true = 朝向相机,应发射
+     */
+    private static boolean solidQuadFacing(PoseStack pose, float[] verts, int base,
+                                           Map<OutlineRenderer.Position, Vector3f> normals,
+                                           float offsetLocal, boolean gui, Vector3f tmp, Vector3f tmpN) {
+        Matrix4f poseMatrix = pose.last().pose();
+        float x0 = verts[base], y0 = verts[base + 1], z0 = verts[base + 2];
+        float ax = verts[base + 3] - x0, ay = verts[base + 4] - y0, az = verts[base + 5] - z0;
+        float bx = verts[base + 6] - x0, by = verts[base + 7] - y0, bz = verts[base + 8] - z0;
+        float gx = ay * bz - az * by;
+        float gy = az * bx - ax * bz;
+        float gz = ax * by - ay * bx;
+        float sx = 0f, sy = 0f, sz = 0f;
+        float cx = 0f, cy = 0f, cz = 0f;
+        for (int v = 0; v < 4; v++) {
+            int i = base + v * 3;
+            Vector3f dir = normals.get(new OutlineRenderer.Position(verts[i], verts[i + 1], verts[i + 2]));
+            if (dir != null) {
+                sx += dir.x();
+                sy += dir.y();
+                sz += dir.z();
+            }
+            float k = dir != null ? offsetLocal + OutlineRenderer.NORMAL_EPSILON : 0.0f;
+            Vector3f p = poseMatrix.transformPosition(
+                    verts[i] + (dir != null ? dir.x() * k : 0.0f),
+                    verts[i + 1] + (dir != null ? dir.y() * k : 0.0f),
+                    verts[i + 2] + (dir != null ? dir.z() * k : 0.0f), tmp);
+            cx += p.x();
+            cy += p.y();
+            cz += p.z();
+        }
+        if (gx * sx + gy * sy + gz * sz < 0f) {
+            gx = -gx;
+            gy = -gy;
+            gz = -gz;
+        }
+        pose.last().transformNormal(gx, gy, gz, tmpN);
+        return OutlineRenderer.isFacingCamera(tmpN.x(), tmpN.y(), tmpN.z(),
+                cx * 0.25f, cy * 0.25f, cz * 0.25f, gui);
+    }
+
     private static Map<OutlineRenderer.Position, Vector3f> aggregateNormals(float[] verts) {
         int quads = verts.length / 12;
         Map<OutlineRenderer.Position, Vector3f> normals = new java.util.HashMap<>();

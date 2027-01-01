@@ -77,7 +77,10 @@
      「距离 + 最近轮廓像素索引」(色相强度衰减用);<b>alpha 渐隐</b>改用独立的
      `computeInteriorEdgeField`(播种=形状轮廓边缘像素、向物品内部 BFS,2027-01-01 回补)：
      旧实现两者共用 `computeEdgeField`(a>0 播种) → 不透明像素 dist 恒 0、渐隐退化成
-     统一乘系数;拆开后不改变已验证的光影混色/精细度口径。
+     统一乘系数;拆开后不改变已验证的光影混色/精细度口径。**alpha 渐隐/半透明仅内置轮廓包
+     「半透明轮廓」(`_builtin_translucent`)生效**(2027-01-02,`Config.translucentModeActive()`)：
+     默认内置程序化包 / RPG 虹灯 / 外部轮廓包一律实心(形状纹理 alpha = 贴图原值,不乘系数不渐隐,
+     `opacityQuantized()` 返回 0 哨兵);`outlineOpacity` 只被半透明包消费。
   3. `emitQuadShape` 输出<b>精灵相对 UV 并钳制到 [0,1]</b>:模组 [0,1] 全图 UV 必须先
      归一化,不钳制会采到图集相邻精灵(整块色块事故)。
   4. <b>厚度线性可调（2026-12-19 取消旧 1 texel 位移下限）</b>：
@@ -117,6 +120,25 @@
   不再用纯几何/边框线/混合双渲染。贴图透明区域无描边是贴图本身的限制,接受。
 - 参考实现:`OutlineRenderer.renderGeoModelOutline` / `renderAzureLibArmorOutline` /
   `renderGeckoLibArmorOutline` 全部用 `armorOutlineRenderType`。
+
+### 3.6.1 3D 描边壳只发射朝向相机的面(2027-01-02,背面/内部面剔除)
+- **事故**:所有描边 RenderType 均 `NO_CULL`(扁平形状纹理需要双面),3D 壳把 6 个面全发射 →
+  半透明轮廓包下正/背/内部面叠加成「一层半透明保护层」并透出内部结构(用户反馈)。
+- **规则**:
+  - 全部 3D 描边壳发射器只发射**朝向相机**的面,背面与朝内面丢弃(所有轮廓包生效,无开关);
+    判据唯一来源 `OutlineRenderer.isFacingCamera(n, c, gui)`:世界相机空间 `dot(n,c) < 0`;
+    GUI 正交空间 `n.z > 0`(GUI pose z 越大越靠近观察者:ortho `setOrtho(0,w,h,0,1000,far)`
+    + modelview `10000-far`;库存方块 `Rx(30)·Ry(225)` 下 UP/NORTH/EAST 为 n.z>0);
+  - 包裹点:`FrontFaceCullConsumer`(包私有,原 `BackFaceCullConsumer` 翻转语义 + `gui` 旗标)
+    用于 `renderArmorOutline`(世界与 GUI 预览)、`renderEntityModelOutline`、`TaczGunOutline.emitCubeOutline`;
+    `renderVertexNormalExpand` / `GeoOutline.writeGeoVertices` / `LionfishOutline.renderLionfishCube` /
+    `BewlrCapture` v2 立体段按 quad 判定(法线经 `Pose.transformNormal` 变换;Geo/Lionfish/BEWLR
+    用「几何法线 × 角点法线和」定向外法线);
+  - **禁止**恢复全 6 面发射;新增 3D 描边壳发射器必须走同一 `isFacingCamera` 判定;
+    扁平形状纹理 4 对角拷贝、BEWLR 平坦捕获 v2.1、展示框薄片不剔除(单面片需双面可见);
+  - 已知缺口(回退路径不剔除):`LionfishOutline.renderInflated`、`BewlrCapture` v1;
+  - 静态门禁:`check_outline_algorithm.py` 的 `face-cull-rule`(判据公式)与 `face-cull-use`
+    (`renderVertexNormalExpand` 必须调用 `isFacingCamera`)。
 
 ### 3.7 光影 fallback 的纯白路径必须逐 sprite 绑定 alpha 形状纹理(零厚度贴片模型)
 - **事故(2026-11-08)**:光影(Iris)+ 混色关时,杜鹃花等平面/十字模型物品描边在下部稀疏贴图区

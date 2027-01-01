@@ -3,6 +3,8 @@ package com.enchantedoutlines.mod.config;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.DoubleConsumer;
 import java.util.function.DoubleFunction;
@@ -48,6 +50,10 @@ public class EnchantedConfigScreen extends Screen {
     /** 分组小标题行高(标签 + 全宽分隔线,比普通行矮)。 */
     private static final int SECTION_HEIGHT = 26;
     private static final int WIDGET_WIDTH = 150;
+    /** 内容区标题行高度(分类名 + 项数 / 搜索摘要 + 分隔线,内容行从该偏移向下开始)。 */
+    private static final int CONTENT_HEADER = 26;
+    /** 顶部搜索框高度。 */
+    private static final int SEARCH_HEIGHT = 18;
 
     // ==================== 主题：深海暗色 + 琥珀金 ====================
     private static final int BG = 0xFF0A0D12;
@@ -60,8 +66,9 @@ public class EnchantedConfigScreen extends Screen {
     private static final int VALUE = 0xFF95A0AC;
     private static final int ACCENT = 0xFFE0A54F;
     private static final int ACCENT_DARK = 0xFFB07F2E;
-    private static final int CATEGORY_SELECTED_BG = 0xFF1A1E26;
-    private static final int CATEGORY_HOVER_BG = 0xFF141922;
+    private static final int CATEGORY_SELECTED_BG = 0xFF1F2735;
+    private static final int CATEGORY_SELECTED_BORDER = 0xFF3A4658;
+    private static final int CATEGORY_HOVER_BG = 0xFF161C26;
     private static final int SUCCESS = 0xFF5ECF9A;
     private static final int SCROLLBAR_TRACK = 0x10FFFFFF;
     private static final int SCROLLBAR_THUMB = 0x55E0A54F;
@@ -83,10 +90,26 @@ public class EnchantedConfigScreen extends Screen {
     private EditBox colorRowBox;
     /** defaultColor 行绑定的配置值(色块点击弹出色板时回写)。 */
     private ModConfigSpec.ConfigValue<String> colorRowValue;
+    /** 顶部搜索框(跨分类实时筛选;搜索词为空 = 分类浏览模式)。 */
+    private EditBox searchBox;
+    /** 当前搜索词(已去首尾空白并转小写)。 */
+    private String searchQuery = "";
+    /** 搜索模式下装配某分类行时:分类名本身命中搜索词 → 该分类全部行强制命中。 */
+    private boolean categoryQueryHit;
 
     // 分类键:general → colors → items → shaders → compat → advanced
     // (2026-11-01 重排:实验性分类删除,RPG 虹灯转正入「颜色与取色」)
     private static final String[] CATEGORIES = {"general", "packs", "colors", "items", "shaders", "compat", "advanced"};
+
+    /**
+     * 行依赖表:配置键 → 该行当前是否生效。依赖未满足时行控件禁用、标签降灰,
+     * tooltip 追加 PREFIX.dep.&lt;key&gt; 一行说明受哪个开关控制,便于区分当前生效与不生效的项。
+     */
+    private static final Map<String, BooleanSupplier> ROW_DEPS = Map.of(
+            "pulseSpeed", () -> Config.PULSE_EFFECT.get(),
+            "rarityColors", () -> Config.ENCHANT_RARITY_AUTO_COLOR.get(),
+            "taczFirstPersonThicknessScale", () -> Config.ENABLE_TACZ_COMPAT.get(),
+            "outlineOpacity", Config::translucentModeActive);
 
     public EnchantedConfigScreen(Screen parent) {
         super(Component.translatable(PREFIX + ".title"));
@@ -94,8 +117,15 @@ public class EnchantedConfigScreen extends Screen {
         this.openTime = System.currentTimeMillis();
     }
 
-    /** 内容行:section=true 为分组小标题(widget 为 null,仅绘制标签与分隔线,加高更矮)。 */
-    private record Row(Component label, AbstractWidget widget, boolean section) {
+    /**
+     * 内容行:section=true 为分组小标题(widget 为 null,仅绘制标签与分隔线,更矮)。
+     *
+     * @param label   行标签(分组标题 / 配置项名称)
+     * @param widget  行控件(分组标题为 null)
+     * @param section 是否分组小标题行
+     * @param key     配置语言键(分组标题与搜索分类头为 null)
+     */
+    private record Row(Component label, AbstractWidget widget, boolean section, String key) {
 
         /** 行高:分组标题 26,普通行 36。 */
         int height() {
@@ -108,15 +138,15 @@ public class EnchantedConfigScreen extends Screen {
     @Override
     protected void init() {
         super.init();
+        // 先清空聚焦:本方法也会被分类切换主动调用,避免聚焦残留指向已被移除的控件
+        this.setFocused(null);
         this.clearWidgets();
         rows.clear();
         categoryButtons.clear();
         colorRowBox = null;
         colorRowValue = null;
         scrollOffset = 0;
-
-        int panelTop = HEADER_HEIGHT;
-        int widgetX = this.width - PADDING - WIDGET_WIDTH;
+        scrollVel = 0;
 
         // 分类导航（侧边栏）- 按功能分组
         addCategoryButton(0, "general");
@@ -127,9 +157,12 @@ public class EnchantedConfigScreen extends Screen {
         addCategoryButton(5, "compat");
         addCategoryButton(6, "advanced");
 
-        // 内容行(2026-12-06 滑条化 + 分组小标题:数值行全部换 OutlineSlider;
-        // 旧物品混色死配置删除,混色强度/描边不透明度滑条入「颜色与取色」)
-        addCategoryRows(panelTop + 12, widgetX);
+        // 顶部搜索框(跨分类实时筛选;搜索词保存在字段里,重建界面时恢复)
+        addSearchBox();
+
+        // 内容行(2026-12-06 滑条化 + 分组小标题;2027-01-02 装配移入 rebuildRows,
+        // 分类切换与搜索筛选共用同一入口)
+        rebuildRows();
 
         // 底部完成按钮(统一主题,round 2)
         doneButton = ThemedButton.primary(CommonComponents.GUI_DONE, b -> onClose())
@@ -137,16 +170,153 @@ public class EnchantedConfigScreen extends Screen {
         this.addRenderableWidget(doneButton);
     }
 
+    /** 顶部右侧搜索框(输入即跨分类筛选,清空恢复当前分类浏览;Ctrl+F 聚焦)。 */
+    private void addSearchBox() {
+        int boxWidth = Mth.clamp(this.width / 3, 100, 180);
+        EditBox box = new EditBox(this.font, this.width - PADDING - boxWidth, 12, boxWidth, SEARCH_HEIGHT,
+                Component.translatable(PREFIX + ".search.label"));
+        box.setMaxLength(48);
+        box.setHint(Component.translatable(PREFIX + ".search.hint"));
+        box.setValue(searchQuery);
+        box.setResponder(this::onSearchChanged);
+        this.searchBox = box;
+        this.addRenderableWidget(box);
+    }
+
     /**
-     * 各分类的内容行构建(2026-12-06 拆分自 init —— 行滑条化 + 分组后方法超长,
-     * 方法长度门禁;仅移动位置,行内容不变)。
+     * 重建内容行(分类切换 / 搜索词变化共用):先摘除旧行控件,再按当前模式装配新行。
+     * 搜索框与分类按钮保留不重建(搜索输入不会丢失焦点)。
+     */
+    private void rebuildRows() {
+        for (Row row : rows) {
+            if (row.widget() != null) {
+                // 聚焦中的行控件即将被重建 → 先取消聚焦,避免按键送往已脱离界面的旧控件
+                if (this.getFocused() == row.widget()) {
+                    this.setFocused(null);
+                }
+                this.removeWidget(row.widget());
+            }
+        }
+        rows.clear();
+        colorRowBox = null;
+        colorRowValue = null;
+        int y = HEADER_HEIGHT + CONTENT_HEADER;
+        int widgetX = this.width - PADDING - WIDGET_WIDTH;
+        if (searchQuery.isEmpty()) {
+            addCategoryRows(selectedCategory, y, widgetX);
+        } else {
+            addSearchRows(y, widgetX);
+        }
+        scrollOffset = 0;
+        scrollVel = 0;
+    }
+
+    /**
+     * 搜索模式行装配:按分类顺序遍历全部设置项,只保留命中搜索词的行;
+     * 某分类只要有命中,就在其行前插入分类标题行(分类名本身命中时整类命中)。
      *
-     * @param y       内容区起始 y
+     * @param y       构建用行 y(渲染期按滚动重新定位)
      * @param widgetX 控件列 x
      */
-    private void addCategoryRows(int y, int widgetX) {
-        switch (selectedCategory) {
-            case 0 -> addGeneralRows(y, widgetX);
+    private void addSearchRows(int y, int widgetX) {
+        for (int cat = 0; cat < CATEGORIES.length; cat++) {
+            int before = rows.size();
+            categoryQueryHit = categoryMatchesQuery(cat);
+            y = addCategoryRows(cat, y, widgetX);
+            categoryQueryHit = false;
+            if (rows.size() > before) {
+                rows.add(before, new Row(Component.translatable(PREFIX + ".category." + CATEGORIES[cat]),
+                        null, true, null));
+            }
+        }
+    }
+
+    /** 搜索框内容变化回调(仅搜索词真正变化时重建内容行)。 */
+    private void onSearchChanged(String text) {
+        String q = normalizeQuery(text);
+        if (q.equals(this.searchQuery)) {
+            return;
+        }
+        this.searchQuery = q;
+        rebuildRows();
+    }
+
+    /**
+     * 程序化设置搜索词(ESC / 清除按钮 / 清空):同步搜索框文本并重建内容行。
+     *
+     * @param text 新搜索词(可为空串)
+     */
+    private void setSearchQuery(String text) {
+        String q = normalizeQuery(text);
+        if (q.equals(this.searchQuery)) {
+            return;
+        }
+        this.searchQuery = q;
+        // 先写入字段再回写输入框:responder 触发时词已相等,自动 no-op
+        this.searchBox.setValue(q);
+        rebuildRows();
+    }
+
+    /**
+     * 搜索词归一化(去首尾空白 + 小写)。
+     *
+     * @param text 原始输入
+     * @return 归一化搜索词(空串 = 分类浏览模式)
+     */
+    private static String normalizeQuery(String text) {
+        return text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 设置行是否命中当前搜索词(空搜索词恒命中):匹配配置键、名称与说明文字。
+     *
+     * @param key 配置语言键
+     * @return true = 命中
+     */
+    private boolean matchesQuery(String key) {
+        if (searchQuery.isEmpty() || categoryQueryHit) {
+            return true;
+        }
+        if (key.toLowerCase(Locale.ROOT).contains(searchQuery)) {
+            return true;
+        }
+        return textOf(PREFIX + "." + key).contains(searchQuery)
+                || textOf(PREFIX + "." + key + ".tooltip").contains(searchQuery);
+    }
+
+    /**
+     * 分类名是否命中当前搜索词(命中时该分类全部设置行展示)。
+     *
+     * @param category 分类下标
+     * @return true = 命中
+     */
+    private boolean categoryMatchesQuery(int category) {
+        return !searchQuery.isEmpty()
+                && textOf(PREFIX + ".category." + CATEGORIES[category]).contains(searchQuery);
+    }
+
+    /**
+     * 语言键 → 小写文本(搜索匹配用)。
+     *
+     * @param langKey 完整语言键
+     * @return 小写翻译文本
+     */
+    private static String textOf(String langKey) {
+        return Component.translatable(langKey).getString().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 某个分类的内容行构建(2026-12-06 拆分自 init;2027-01-02 增加 category 参数,
+     * 供搜索模式跨分类遍历复用)。
+     *
+     * @param category 分类下标(0..CATEGORIES.length-1)
+     * @param y        构建用行 y(渲染期按滚动重新定位,不依赖此值)
+     * @param widgetX  控件列 x
+     * @return 下一行 y
+     */
+    private int addCategoryRows(int category, int y, int widgetX) {
+        switch (category) {
+            case 0 -> y = addGeneralRows(y, widgetX);
             case 1 -> { // packs 轮廓包(独立选择界面,对齐 Iris 光影包体验)
                 // 入口按钮:打开 OutlinePackSelectScreen(内置展柜实时预览 + 拖放 + 打开文件夹)
                 y = addButtonRow(y, "outlinePackSelect", widgetX,
@@ -155,7 +325,7 @@ public class EnchantedConfigScreen extends Screen {
                 y = addLongTextRow(y, "outlinePacks", Config.OUTLINE_PACKS, widgetX,
                         OutlinePackManager::syncSelection);
             }
-            case 2 -> addColorRows(y, widgetX);
+            case 2 -> y = addColorRows(y, widgetX);
             case 3 -> { // items 逐物品规则
                 y = addLongTextRow(y, "enabledItems", Config.ENABLED_ITEMS, widgetX);
                 y = addLongTextRow(y, "disabledItems", Config.DISABLED_ITEMS, widgetX);
@@ -166,6 +336,7 @@ public class EnchantedConfigScreen extends Screen {
                 y = addBooleanRow(y, "armorPixelColorGlint", Config.ARMOR_PIXEL_COLOR_GLINT, widgetX);
                 y = addBooleanRow(y, "outlineExposureReduce", Config.OUTLINE_EXPOSURE_REDUCE, widgetX);
                 y = addBooleanRow(y, "irisEmissiveFallback", Config.IRIS_EMISSIVE_FALLBACK, widgetX);
+                y = addSliderRow(y, "outlineGlowStrength", Config.OUTLINE_GLOW_STRENGTH, 0.1, 1.0, 0.05, widgetX);
             }
             case 5 -> { // compat 模组兼容
                 y = addBooleanRow(y, "taczCompat", Config.ENABLE_TACZ_COMPAT, widgetX);
@@ -182,20 +353,34 @@ public class EnchantedConfigScreen extends Screen {
                 y = addSliderRow(y, "shapeTextureCacheLimit", Config.SHAPE_TEXTURE_CACHE_LIMIT, 32, 2048, 32, widgetX);
             }
         }
+        return y;
     }
 
-    /** general 通用行(拆分自 addCategoryRows,方法长度门禁)。 */
-    private void addGeneralRows(int y, int widgetX) {
+    /**
+     * general 通用行(拆分自 addCategoryRows,方法长度门禁)。
+     *
+     * @param y       构建用行 y
+     * @param widgetX 控件列 x
+     * @return 下一行 y
+     */
+    private int addGeneralRows(int y, int widgetX) {
         y = addBooleanRow(y, "enable", Config.ENABLE, widgetX);
         y = addSectionRow(y, "general.thickness");
         y = addSliderRow(y, "thickness", Config.THICKNESS, 0.0, 8.0, 0.1, widgetX);
         y = addSliderRow(y, "armorThickness", Config.ARMOR_THICKNESS, 0.0, 20.0, 0.5, widgetX);
+        y = addBooleanRow(y, "armorUniformExpand", Config.ARMOR_UNIFORM_EXPAND, widgetX);
         y = addFollowableSliderRow(y, "itemFrameThickness", Config.ITEM_FRAME_THICKNESS, 8.0, 0.5, widgetX);
-        addFollowableSliderRow(y, "groundThickness", Config.GROUND_THICKNESS, 8.0, 0.5, widgetX);
+        return addFollowableSliderRow(y, "groundThickness", Config.GROUND_THICKNESS, 8.0, 0.5, widgetX);
     }
 
-    /** colors 颜色与取色行(2026-12-06:混色强度/不透明度滑条入本页;拆分自 addCategoryRows)。 */
-    private void addColorRows(int y, int widgetX) {
+    /**
+     * colors 颜色与取色行(2026-12-06:混色强度/不透明度滑条入本页;拆分自 addCategoryRows)。
+     *
+     * @param y       构建用行 y
+     * @param widgetX 控件列 x
+     * @return 下一行 y
+     */
+    private int addColorRows(int y, int widgetX) {
         y = addSectionRow(y, "colors.base");
         y = addColorRow(y, "defaultColor", Config.DEFAULT_COLOR, widgetX);
         y = addMergeModeRow(y, widgetX);
@@ -210,7 +395,7 @@ public class EnchantedConfigScreen extends Screen {
         y = addBooleanRow(y, "enableRPGRainbow", Config.ENABLE_RPG_RAINBOW, widgetX);
         y = addBooleanRow(y, "disableVanillaGlint", Config.DISABLE_VANILLA_GLINT, widgetX);
         y = addBooleanRow(y, "pulseEffect", Config.PULSE_EFFECT, widgetX);
-        addSliderRow(y, "pulseSpeed", Config.PULSE_SPEED, 0.2, 3.0, 0.1, widgetX);
+        return addSliderRow(y, "pulseSpeed", Config.PULSE_SPEED, 0.2, 3.0, 0.1, widgetX);
     }
 
     /** 侧边栏分类按钮步距(动态压缩,下限 18;剩余越界部分由侧边栏滚动搞定)。 */
@@ -237,27 +422,29 @@ public class EnchantedConfigScreen extends Screen {
         int w = SIDEBAR_WIDTH - 12;
         CategoryButton button = new CategoryButton(selectedCategory == index, x, y, w, 22,
                 Component.translatable(PREFIX + ".category." + key), b -> {
-                    if (index != selectedCategory) {
-                        selectedCategory = index;
-                        openTime = System.currentTimeMillis();
-                        init();
+                    // 搜索模式下点击任意分类 = 退出搜索并切到该分类;分类浏览模式下点当前分类无操作
+                    if (searchQuery.isEmpty() && index == selectedCategory) {
+                        return;
                     }
+                    selectedCategory = index;
+                    searchQuery = "";
+                    openTime = System.currentTimeMillis();
+                    init();
                 });
         categoryButtons.add(button);
         this.addRenderableWidget(button);
     }
 
     private int addBooleanRow(int y, String key, ModConfigSpec.BooleanValue value, int widgetX) {
-        // 统一主题(round 2):原版 CycleButton → ThemedCycleButton(点击循环 开启/关闭)
-        ThemedCycleButton<Boolean> button = new ThemedCycleButton<>(widgetX, y + 4, WIDGET_WIDTH, 20,
-                List.of(Boolean.TRUE, Boolean.FALSE),
-                value.get() ? 0 : 1,
-                v -> Component.translatable(PREFIX + ".value." + (v ? "on" : "off")),
+        // 布尔行用拨动开关(2027-01-02):开启金/关闭灰 + 滑块位置双重区分,替代旧的循环按钮
+        ThemedToggle toggle = new ThemedToggle(widgetX, y + 4, WIDGET_WIDTH, 20, value.get(),
+                Component.translatable(PREFIX + ".value.on"),
+                Component.translatable(PREFIX + ".value.off"),
                 v -> {
                     value.set(v);
                     markChanged();
                 });
-        registerRow(key, button);
+        registerRow(key, toggle);
         return y + ROW_HEIGHT;
     }
 
@@ -342,7 +529,10 @@ public class EnchantedConfigScreen extends Screen {
      * @return 下一行 y
      */
     private int addSectionRow(int y, String key) {
-        rows.add(new Row(Component.translatable(PREFIX + ".section." + key), null, true));
+        // 搜索模式下不保留分组小标题(改由搜索分类头分组)
+        if (searchQuery.isEmpty()) {
+            rows.add(new Row(Component.translatable(PREFIX + ".section." + key), null, true, null));
+        }
         return y + SECTION_HEIGHT;
     }
 
@@ -372,9 +562,10 @@ public class EnchantedConfigScreen extends Screen {
             }
         });
         box.setValue(value.get());
-        this.colorRowBox = box;
-        this.colorRowValue = value;
-        registerRow(key, box);
+        if (registerRow(key, box)) {
+            this.colorRowBox = box;
+            this.colorRowValue = value;
+        }
         return y + ROW_HEIGHT;
     }
 
@@ -417,10 +608,46 @@ public class EnchantedConfigScreen extends Screen {
     }
 
 
-    private void registerRow(String key, AbstractWidget widget) {
-        widget.setTooltip(Tooltip.create(Component.translatable(PREFIX + "." + key + ".tooltip")));
-        rows.add(new Row(Component.translatable(PREFIX + "." + key), widget, false));
+    /**
+     * 登记一行(分组标题以外的交互行)。
+     *
+     * @param key    配置语言键(名称 = PREFIX.key,tooltip = PREFIX.key.tooltip)
+     * @param widget 行控件
+     * @return true = 已加入(搜索模式下未命中的行不加入,控件由调用方丢弃)
+     */
+    private boolean registerRow(String key, AbstractWidget widget) {
+        if (!matchesQuery(key)) {
+            return false;
+        }
+        widget.setTooltip(Tooltip.create(rowTooltip(key)));
+        rows.add(new Row(Component.translatable(PREFIX + "." + key), widget, false, key));
         this.addRenderableWidget(widget);
+        return true;
+    }
+
+    /**
+     * 行 tooltip:说明文字;有依赖项的行追加一行,说明受哪个开关控制。
+     *
+     * @param key 配置语言键
+     * @return tooltip 文本
+     */
+    private static Component rowTooltip(String key) {
+        Component tip = Component.translatable(PREFIX + "." + key + ".tooltip");
+        if (!ROW_DEPS.containsKey(key)) {
+            return tip;
+        }
+        return tip.copy().append("\n").append(Component.translatable(PREFIX + ".dep." + key));
+    }
+
+    /**
+     * 行依赖是否满足(无依赖恒 true);不满足时该行控件禁用、标签降灰。
+     *
+     * @param key 配置语言键
+     * @return true = 当前生效
+     */
+    private static boolean isRowActive(String key) {
+        BooleanSupplier dep = key == null ? null : ROW_DEPS.get(key);
+        return dep == null || dep.getAsBoolean();
     }
 
     /** 全部行高总和(滚动上限计算用,含分组标题行)。 */
@@ -451,18 +678,12 @@ public class EnchantedConfigScreen extends Screen {
         float progress = openProgress();
         int alpha = (int) (progress * 255);
         int animY = (int) ((1f - progress) * 10f);
-
         int panelTop = HEADER_HEIGHT;
         int panelBottom = this.height - FOOTER_HEIGHT;
 
-        // 背景
+        // 背景 + 顶部标题区(强调线 / 标题 / 副标题 / 搜索框)
         gui.fill(0, 0, this.width, this.height, BG);
-
-        // 顶部：强调线 + 标题 + 副标题
-        gui.fill(PADDING, panelTop - 2, this.width - PADDING, panelTop - 1, ACCENT);
-        gui.drawString(this.font, this.title, PADDING + 2, 14 + animY, (alpha << 24) | (TITLE & 0xFFFFFF));
-        gui.drawString(this.font, Component.translatable(PREFIX + ".subtitle"),
-                PADDING + 2, 27 + animY, (alpha << 24) | (HINT & 0xFFFFFF));
+        renderHeader(gui, panelTop, alpha, animY, mouseX, mouseY, partialTick);
 
         // 面板
         gui.fill(PADDING, panelTop, this.width - PADDING, panelBottom, PANEL);
@@ -470,19 +691,11 @@ public class EnchantedConfigScreen extends Screen {
         // 侧边栏分隔线
         gui.fill(CONTENT_LEFT - 8, panelTop, CONTENT_LEFT - 6, panelBottom, DIVIDER);
 
-        // 侧边栏分类按钮(裁剪 + 独立滚动,round 2 修复:小 GUI 高度越界不可滚)
-        this.sidebarScroll = Mth.clamp(this.sidebarScroll, 0, maxSidebarScroll());
-        gui.enableScissor(PADDING, panelTop + 4, CONTENT_LEFT - 8, panelBottom);
-        for (int i = 0; i < categoryButtons.size(); i++) {
-            CategoryButton b = categoryButtons.get(i);
-            b.setY(HEADER_HEIGHT + 10 - this.sidebarScroll + i * sidebarStep());
-            b.render(gui, mouseX, mouseY, partialTick);
-        }
-        gui.disableScissor();
-
+        renderSidebar(gui, panelTop, panelBottom, mouseX, mouseY, partialTick);
+        // 内容区标题行(当前分类名 + 项数 / 搜索摘要)
+        renderContentHeader(gui, panelTop);
         // 内容区(裁剪 + 滚动;行驱动定位与分组标题渲染见 renderRows,2026-12-06 拆分)
         renderRows(gui, panelTop, panelBottom, alpha, animY, mouseX, mouseY, partialTick);
-
         renderScrollbar(gui, panelTop, panelBottom);
 
         // 底部反馈(仅保留保存提示;滚动提示与完成按钮重叠,已移除)
@@ -491,56 +704,192 @@ public class EnchantedConfigScreen extends Screen {
             gui.drawCenteredString(this.font, Component.translatable(PREFIX + ".saved"),
                     this.width / 2, this.height - 24, (flash << 24) | (SUCCESS & 0xFFFFFF));
         }
-
         doneButton.render(gui, mouseX, mouseY, partialTick);
     }
 
+    /** 顶部标题区:强调线、标题、副标题与右侧搜索框(含清除叉号)。 */
+    private void renderHeader(GuiGraphics gui, int panelTop, int alpha, int animY,
+                              int mouseX, int mouseY, float partialTick) {
+        gui.fill(PADDING, panelTop - 2, this.width - PADDING, panelTop - 1, ACCENT);
+        gui.drawString(this.font, this.title, PADDING + 2, 14 + animY, (alpha << 24) | (TITLE & 0xFFFFFF));
+        gui.drawString(this.font, Component.translatable(PREFIX + ".subtitle"),
+                PADDING + 2, 27 + animY, (alpha << 24) | (HINT & 0xFFFFFF));
+        if (searchBox == null) {
+            return;
+        }
+        Component label = Component.translatable(PREFIX + ".search.label");
+        gui.drawString(this.font, label, searchBox.getX() - 6 - this.font.width(label),
+                searchBox.getY() + 5, HINT);
+        searchBox.render(gui, mouseX, mouseY, partialTick);
+        if (!searchQuery.isEmpty()) {
+            drawClearCross(gui, searchBox.getX() + searchBox.getWidth() - 12,
+                    searchBox.getY() + 6, isOverClear(mouseX, mouseY) ? ACCENT : VALUE);
+        }
+    }
+
+    /** 侧边栏分类按钮(裁剪 + 独立滚动;搜索模式下不显示选中态,点击即退出搜索并切换分类)。 */
+    private void renderSidebar(GuiGraphics gui, int panelTop, int panelBottom,
+                               int mouseX, int mouseY, float partialTick) {
+        this.sidebarScroll = Mth.clamp(this.sidebarScroll, 0, maxSidebarScroll());
+        gui.enableScissor(PADDING, panelTop + 4, CONTENT_LEFT - 8, panelBottom);
+        for (int i = 0; i < categoryButtons.size(); i++) {
+            CategoryButton b = categoryButtons.get(i);
+            b.setSelected(searchQuery.isEmpty() && selectedCategory == i);
+            b.setY(HEADER_HEIGHT + 10 - this.sidebarScroll + i * sidebarStep());
+            b.render(gui, mouseX, mouseY, partialTick);
+        }
+        gui.disableScissor();
+    }
+
+    /** 内容区标题行:分类名 + 项数(搜索模式为搜索摘要),下方细分隔线。 */
+    private void renderContentHeader(GuiGraphics gui, int panelTop) {
+        int x = CONTENT_LEFT;
+        int y = panelTop + 9;
+        if (searchQuery.isEmpty()) {
+            Component name = Component.translatable(PREFIX + ".category." + CATEGORIES[selectedCategory]);
+            gui.drawString(this.font, name, x, y, ACCENT);
+            gui.drawString(this.font, Component.translatable(PREFIX + ".content.count", rowCount()),
+                    x + this.font.width(name) + 8, y, HINT);
+        } else {
+            gui.drawString(this.font,
+                    Component.translatable(PREFIX + ".search.results", searchQuery, rowCount()),
+                    x, y, ACCENT);
+        }
+        gui.fill(x, y + 13, this.width - PADDING - 8, y + 14, DIVIDER);
+    }
+
     /**
-     * 内容行渲染(行驱动定位:分组标题与控件行同一循环,分组行加高更矮;
-     * 2026-12-06 拆分自 render —— 行滑条化 + 分组后方法超长,方法长度门禁)。
+     * 搜索清除按钮的像素叉号(7x7)。
+     *
+     * @param gui   绘制上下文
+     * @param cx    叉号左上角 x
+     * @param cy    叉号左上角 y
+     * @param color 颜色
+     */
+    private static void drawClearCross(GuiGraphics gui, int cx, int cy, int color) {
+        for (int i = 0; i < 7; i++) {
+            gui.fill(cx + i, cy + i, cx + i + 1, cy + i + 1, color);
+            gui.fill(cx + 6 - i, cy + i, cx + 7 - i, cy + i + 1, color);
+        }
+    }
+
+    /** 鼠标是否悬停在搜索框右侧的清除按钮区域。 */
+    private boolean isOverClear(double mouseX, double mouseY) {
+        if (searchBox == null) {
+            return false;
+        }
+        int right = searchBox.getX() + searchBox.getWidth();
+        return mouseX >= right - 17 && mouseX < right - 2
+                && mouseY >= searchBox.getY() && mouseY < searchBox.getY() + searchBox.getHeight();
+    }
+
+    /** 当前 rows 中的配置项行数(不含分组标题与搜索分类头)。 */
+    private int rowCount() {
+        int count = 0;
+        for (Row row : rows) {
+            if (!row.section()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * 内容行渲染(行驱动定位:分组标题与控件行同一循环,分组行更矮;
+     * 2026-12-06 拆分自 render —— 行滑条化 + 分组后方法超长,方法长度门禁;
+     * 2027-01-02 单行绘制抽到 renderRow,并支持无结果提示)。
+     *
+     * @param gui         绘制上下文
+     * @param panelTop    面板顶 y
+     * @param panelBottom 面板底 y
+     * @param alpha       入场透明度
+     * @param animY       入场整体下移
+     * @param mouseX      鼠标 x
+     * @param mouseY      鼠标 y
+     * @param partialTick 帧插值
      */
     private void renderRows(GuiGraphics gui, int panelTop, int panelBottom, int alpha, int animY,
                             int mouseX, int mouseY, float partialTick) {
         applyScrollInertia();
-        gui.enableScissor(CONTENT_LEFT, panelTop + 6, this.width - PADDING, panelBottom - 6);
-
+        gui.enableScissor(CONTENT_LEFT, panelTop + CONTENT_HEADER - 2, this.width - PADDING, panelBottom - 6);
         long elapsed = System.currentTimeMillis() - openTime;
-        int cy = panelTop + 12 - scrollOffset + animY;
+        int cy = panelTop + CONTENT_HEADER - scrollOffset + animY;
         int index = 0;
         for (Row row : rows) {
             // 分类切换逐行错峰淡入(round 2):每行延迟 40ms,easeOutCubic,行内容轻微下移入位
             float progress = entryProgress(elapsed, Math.min(index, 10));
             int rowAlpha = (int) (alpha * progress);
             int rowAnimY = (int) ((1f - progress) * 8f);
-            if (row.section()) {
-                if (cy + row.height() > panelTop && cy < panelBottom) {
-                    gui.drawString(this.font, row.label(), CONTENT_LEFT, cy + 4 + rowAnimY,
-                            (rowAlpha << 24) | (ACCENT & 0xFFFFFF));
-                    gui.fill(CONTENT_LEFT, cy + 17, this.width - PADDING, cy + 18, DIVIDER);
-                }
-            } else if (row.widget() != null) {
-                AbstractWidget w = row.widget();
-                w.setY(cy + 6 + rowAnimY);
-                w.visible = cy + ROW_HEIGHT > panelTop && cy < panelBottom;
-                gui.drawString(this.font, row.label(),
-                        CONTENT_LEFT, cy + 8 + rowAnimY, (rowAlpha << 24) | (LABEL & 0xFFFFFF));
-                if (w.visible) {
-                    w.render(gui, mouseX, mouseY, partialTick);
-                }
-            }
+            boolean inView = cy + row.height() > panelTop + CONTENT_HEADER && cy < panelBottom;
+            renderRow(gui, row, cy, inView, rowAlpha, rowAnimY, mouseX, mouseY, partialTick);
             cy += row.height();
             index++;
         }
-        // defaultColor 行色块入口(2026-11-01):画在行 EditBox 左侧 28px,点击弹出色板
-        if (colorRowBox != null && colorRowBox.visible) {
-            int sx = colorRowBox.getX() - 32;
-            int sy = colorRowBox.getY();
-            Integer rgb = Config.parseHex(colorRowValue.get());
-            gui.fill(sx, sy, sx + 28, sy + 20, 0xFF000000 | (rgb != null ? rgb : 0x55FFFF));
-            boolean hover = mouseX >= sx && mouseX < sx + 28 && mouseY >= sy && mouseY < sy + 20;
-            gui.renderOutline(sx - 1, sy - 1, 30, 22, hover ? 0xFFFFFFFF : 0xFF2A2F38);
+        if (rows.isEmpty() && !searchQuery.isEmpty()) {
+            gui.drawCenteredString(this.font, Component.translatable(PREFIX + ".search.empty"),
+                    (CONTENT_LEFT + this.width - PADDING) / 2, panelTop + CONTENT_HEADER + 16, HINT);
         }
+        // defaultColor 行色块入口(2026-11-01):画在行 EditBox 左侧 28px,点击弹出色板
+        renderColorSwatch(gui, mouseX, mouseY);
         gui.disableScissor();
+    }
+
+    /**
+     * 单行绘制:分组标题(琥珀金标签 + 分隔线)或配置项行(标签 + 控件;依赖未满足时控件禁用、标签降灰)。
+     *
+     * @param gui         绘制上下文
+     * @param row         行
+     * @param cy          行顶 y(已含滚动与入场偏移基数)
+     * @param inView      是否落在可视区
+     * @param rowAlpha    行透明度(含入场动画)
+     * @param rowAnimY    行入场下移偏移
+     * @param mouseX      鼠标 x
+     * @param mouseY      鼠标 y
+     * @param partialTick 帧插值
+     */
+    private void renderRow(GuiGraphics gui, Row row, int cy, boolean inView, int rowAlpha, int rowAnimY,
+                           int mouseX, int mouseY, float partialTick) {
+        if (row.section()) {
+            if (inView) {
+                gui.drawString(this.font, row.label(), CONTENT_LEFT, cy + 4 + rowAnimY,
+                        (rowAlpha << 24) | (ACCENT & 0xFFFFFF));
+                gui.fill(CONTENT_LEFT, cy + 17, this.width - PADDING, cy + 18, DIVIDER);
+            }
+            return;
+        }
+        AbstractWidget w = row.widget();
+        if (w == null) {
+            return;
+        }
+        boolean enabled = isRowActive(row.key());
+        w.active = enabled;
+        w.visible = inView;
+        w.setY(cy + 6 + rowAnimY);
+        int labelColor = enabled ? LABEL : HINT;
+        gui.drawString(this.font, row.label(), CONTENT_LEFT, cy + 8 + rowAnimY,
+                (rowAlpha << 24) | (labelColor & 0xFFFFFF));
+        if (inView) {
+            w.render(gui, mouseX, mouseY, partialTick);
+        }
+    }
+
+    /**
+     * defaultColor 行色块入口:画在行 EditBox 左侧 28px,点击弹出色板。
+     *
+     * @param gui    绘制上下文
+     * @param mouseX 鼠标 x
+     * @param mouseY 鼠标 y
+     */
+    private void renderColorSwatch(GuiGraphics gui, int mouseX, int mouseY) {
+        if (colorRowBox == null || !colorRowBox.visible) {
+            return;
+        }
+        int sx = colorRowBox.getX() - 32;
+        int sy = colorRowBox.getY();
+        Integer rgb = Config.parseHex(colorRowValue.get());
+        gui.fill(sx, sy, sx + 28, sy + 20, 0xFF000000 | (rgb != null ? rgb : 0x55FFFF));
+        boolean hover = mouseX >= sx && mouseX < sx + 28 && mouseY >= sy && mouseY < sy + 20;
+        gui.renderOutline(sx - 1, sy - 1, 30, 22, hover ? 0xFFFFFFFF : 0xFF2A2F38);
     }
 
     /** 错峰淡入进度:每行延迟 40ms,220ms easeOutCubic(随 renderRows 逐行调用)。 */
@@ -556,7 +905,7 @@ public class EnchantedConfigScreen extends Screen {
             return;
         }
         int panelBottom = this.height - FOOTER_HEIGHT;
-        int visible = panelBottom - HEADER_HEIGHT - 12;
+        int visible = panelBottom - HEADER_HEIGHT - CONTENT_HEADER;
         int maxScroll = Math.max(0, contentHeight() - visible);
         this.scrollOffset = Mth.clamp(this.scrollOffset + (int) this.scrollVel, 0, maxScroll);
         this.scrollVel *= 0.85;
@@ -567,7 +916,7 @@ public class EnchantedConfigScreen extends Screen {
 
     private void renderScrollbar(GuiGraphics gui, int panelTop, int panelBottom) {
         int contentH = contentHeight();
-        int visible = panelBottom - panelTop - 12;
+        int visible = panelBottom - panelTop - CONTENT_HEADER;
         if (contentH <= visible) {
             return;
         }
@@ -585,6 +934,10 @@ public class EnchantedConfigScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        // 顶部标题区(搜索框所在)不响应滚轮
+        if (mouseY < HEADER_HEIGHT) {
+            return false;
+        }
         // 悬停侧边栏 = 滚分类(round 2);悬停内容区 = 滚动条惯性(滚轮给速度增量,衰减在 render)
         if (mouseX < CONTENT_LEFT - 8) {
             this.sidebarScroll = Mth.clamp(this.sidebarScroll - (int) (scrollY * 18), 0, maxSidebarScroll());
@@ -596,6 +949,11 @@ public class EnchantedConfigScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        // 搜索框清除按钮:有搜索词时点击右侧叉号清空
+        if (!searchQuery.isEmpty() && isOverClear(mouseX, mouseY)) {
+            setSearchQuery("");
+            return true;
+        }
         // defaultColor 行色块入口:点击弹出色板选择器
         if (colorRowBox != null && colorRowBox.visible
                 && mouseX >= colorRowBox.getX() - 32 && mouseX < colorRowBox.getX() - 4
@@ -606,7 +964,28 @@ public class EnchantedConfigScreen extends Screen {
             }));
             return true;
         }
-        return super.mouseClicked(mouseX, mouseY, button);
+        boolean handled = super.mouseClicked(mouseX, mouseY, button);
+        if (!handled) {
+            // 点击空白处取消输入框聚焦(搜索框 / 颜色输入框)
+            this.setFocused(null);
+        }
+        return handled;
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        // Ctrl+F 聚焦搜索框
+        if (keyCode == GLFW.GLFW_KEY_F && (modifiers & GLFW.GLFW_MOD_CONTROL) != 0) {
+            this.setFocused(searchBox);
+            return true;
+        }
+        // 搜索框聚焦且有搜索词时,ESC 先清空搜索,再按一次才关闭界面
+        if (keyCode == GLFW.GLFW_KEY_ESCAPE && searchBox != null && searchBox.isFocused()
+                && !searchQuery.isEmpty()) {
+            setSearchQuery("");
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
     @Override
@@ -654,6 +1033,10 @@ public class EnchantedConfigScreen extends Screen {
 
         /** 拖块悬停/拖动增亮色(round 2 细节动效)。 */
         private static final int THUMB_HOVER = 0xFFFFCE73;
+        /** 依赖项未满足(禁用)时的轨道/拖块/文字色。 */
+        private static final int DISABLED_TRACK = 0xFF2B3038;
+        private static final int DISABLED_THUMB = 0xFF3A424C;
+        private static final int DISABLED_TEXT = 0xFF57606B;
 
         @SuppressWarnings("this-escape")
         OutlineSlider(int x, int y, int w, int h, double value, double min, double max, double step,
@@ -686,16 +1069,19 @@ public class EnchantedConfigScreen extends Screen {
 
         @Override
         protected void renderWidget(GuiGraphics gui, int mouseX, int mouseY, float partialTick) {
+            boolean enabled = this.isActive();
+            boolean highlight = enabled && (this.isHovered() || this.dragging);
             int trackY = getY() + 15;
             double t = (this.value - this.min) / Math.max(1.0e-6, this.max - this.min);
             int fillEnd = getX() + 4 + (int) (t * (getWidth() - 8));
             gui.fill(getX() + 4, trackY - 1, getX() + getWidth() - 4, trackY + 1, SCROLLBAR_TRACK);
-            gui.fill(getX() + 4, trackY - 1, Math.max(getX() + 4, fillEnd), trackY + 1, ACCENT_DARK);
+            gui.fill(getX() + 4, trackY - 1, Math.max(getX() + 4, fillEnd), trackY + 1,
+                    enabled ? ACCENT_DARK : DISABLED_TRACK);
             int thumbX = Mth.clamp(fillEnd - 3, getX() + 1, getX() + getWidth() - 7);
             gui.fill(thumbX, getY() + 11, thumbX + 6, getY() + 19,
-                    this.isHovered() || this.dragging ? THUMB_HOVER : VALUE);
+                    !enabled ? DISABLED_THUMB : (highlight ? THUMB_HOVER : VALUE));
             gui.drawCenteredString(font, getMessage(), getX() + getWidth() / 2, getY() + 3,
-                    this.isHovered() || this.dragging ? LABEL : VALUE);
+                    !enabled ? DISABLED_TEXT : (highlight ? LABEL : VALUE));
         }
 
         @Override
@@ -737,11 +1123,17 @@ public class EnchantedConfigScreen extends Screen {
     // ==================== 分类按钮（自绘） ====================
 
     private final class CategoryButton extends Button {
-        private final boolean selected;
+        /** 选中态(每帧由 renderSidebar 按当前分类 / 搜索模式刷新,故非 final)。 */
+        private boolean selected;
 
         CategoryButton(boolean selected, int x, int y, int w, int h,
                        Component message, OnPress onPress) {
             super(x, y, w, h, message, onPress, DEFAULT_NARRATION);
+            this.selected = selected;
+        }
+
+        /** 设置选中态。 */
+        void setSelected(boolean selected) {
             this.selected = selected;
         }
 
@@ -757,7 +1149,9 @@ public class EnchantedConfigScreen extends Screen {
             }
             gui.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), bg);
             if (selected) {
+                // 选中态三重区分:提亮底色 + 左侧琥珀金竖条 + 整体描边
                 gui.fill(getX(), getY() + 3, getX() + 2, getY() + getHeight() - 3, ACCENT);
+                gui.renderOutline(getX(), getY(), getWidth(), getHeight(), CATEGORY_SELECTED_BORDER);
             }
             int color = selected ? ACCENT : (this.isHovered() ? TITLE : VALUE);
             gui.drawCenteredString(font, getMessage(), getX() + getWidth() / 2,

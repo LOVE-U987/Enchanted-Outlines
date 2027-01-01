@@ -150,7 +150,8 @@ public final class TaczGunOutline {
         float scale = 1f + thickness * OutlineRenderer.THICKNESS_SCALE * OutlineRenderer.bewlrInflatePerThickness();
         renderer.setOutlineAlphaBoost(2.0f);
         VertexConsumer consumer = renderer.outlineBuffers.getBuffer(renderer.armorOutlineRenderType(texture, color));
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        // 顶点色乘光影发光强度（烘焙形状纹理用的 color 不变）
+        int packedColor = renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         // 从本体刚渲染完的同一批根部件走查(与本体同树同帧)
         List<BedrockPart> roots = model.getShouldRender();
         if (roots != null) {
@@ -306,7 +307,11 @@ public final class TaczGunOutline {
             float g = ((packedColor >>> 8) & 0xFF) / 255.0f;
             float b = (packedColor & 0xFF) / 255.0f;
             float a = ((packedColor >>> 24) & 0xFF) / 255.0f;
-            cube.compile(p, consumer, OutlineRenderer.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, r, g, b, a);
+            // 3D 描边壳面剔除(2027-01-02):TaCZ compile 提供渲染空间法线,只留朝向相机的壳面
+            OutlineRenderer.FrontFaceCullConsumer cull =
+                    new OutlineRenderer.FrontFaceCullConsumer(consumer, OutlineRenderer.isInGuiRender());
+            cube.compile(p, cull, OutlineRenderer.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, r, g, b, a);
+            cull.finish();
         } finally {
             p.pose().set(original);
         }

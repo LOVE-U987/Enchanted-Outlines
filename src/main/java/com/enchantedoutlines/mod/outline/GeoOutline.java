@@ -396,20 +396,89 @@ final class GeoOutline {
         return true;
     }
 
-    /** 写 Geo cube 的 24 个外扩顶点到 consumer(顶点法线外扩 / 采样贴图共用)。 */
+    /**
+     * 写 Geo cube 的外扩顶点到 consumer(顶点法线外扩 / 采样贴图共用)。
+     * 3D 描边壳面剔除(2027-01-02):24 顶点 = 6 面 × 4,逐面判定是否朝向相机,
+     * 背向面与朝向内部的面不发射(见 {@link #geoFaceFacing})。
+     */
     private static void writeGeoVertices(PoseStack pose, ExpandedGeoCube ec, VertexConsumer consumer,
                                          int packedColor, float offset) {
         Matrix4f poseMatrix = pose.last().pose();
         Vector3f tmp = new Vector3f();
-        for (int i = 0; i < ExpandedGeoCube.QUAD_VERTICES; i++) {
-            Vector3f p = poseMatrix.transformPosition(
-                    ec.x[i] + ec.nx[i] * offset,
-                    ec.y[i] + ec.ny[i] * offset,
-                    ec.z[i] + ec.nz[i] * offset, tmp);
-            consumer.addVertex(p.x(), p.y(), p.z(), packedColor,
-                    ec.u[i], ec.v[i], OverlayTexture.NO_OVERLAY, OutlineRenderer.FULL_BRIGHT,
-                    ec.nx[i], ec.ny[i], ec.nz[i]);
+        Vector3f tmpN = new Vector3f();
+        boolean gui = OutlineRenderer.isInGuiRender();
+        for (int f = 0; f < ExpandedGeoCube.QUAD_VERTICES; f += 4) {
+            if (!geoFaceFacing(pose, ec, f, offset, gui, tmp, tmpN)) {
+                continue;
+            }
+            for (int i = f; i < f + 4; i++) {
+                Vector3f p = poseMatrix.transformPosition(
+                        ec.x[i] + ec.nx[i] * offset,
+                        ec.y[i] + ec.ny[i] * offset,
+                        ec.z[i] + ec.nz[i] * offset, tmp);
+                consumer.addVertex(p.x(), p.y(), p.z(), packedColor,
+                        ec.u[i], ec.v[i], OverlayTexture.NO_OVERLAY, OutlineRenderer.FULL_BRIGHT,
+                        ec.nx[i], ec.ny[i], ec.nz[i]);
+            }
         }
+    }
+
+    /**
+     * Geo cube 单面(base 起 4 个顶点)的朝向判定(3D 描边壳面剔除)。
+     * <p>
+     * 用外扩后的 4 个变换位置求几何法线(3 顶点叉积),再以 4 个角点法线(法线矩阵变换后)
+     * 之和定向得外法线(角点法线是聚合方向,不能直接当面向);面中心 = 4 顶点均值;
+     * 统一委托 {@link OutlineRenderer#isFacingCamera}。退化面(叉积为零)自然返回 false。
+     *
+     * @param pose   cube 所在 PoseStack(渲染空间)
+     * @param ec     外扩后的静态 cube 几何
+     * @param base   面在 24 顶点数组中的起点
+     * @param offset 外扩距离
+     * @param gui    true = GUI 正交空间
+     * @param tmp    复用:变换后位置
+     * @param tmpN   复用:变换后法线
+     * @return true = 朝向相机,应发射
+     */
+    private static boolean geoFaceFacing(PoseStack pose, ExpandedGeoCube ec, int base, float offset,
+                                         boolean gui, Vector3f tmp, Vector3f tmpN) {
+        Matrix4f poseMatrix = pose.last().pose();
+        float x0 = 0f, y0 = 0f, z0 = 0f;
+        float x1 = 0f, y1 = 0f, z1 = 0f;
+        float x2 = 0f, y2 = 0f, z2 = 0f;
+        float cx = 0f, cy = 0f, cz = 0f;
+        float sx = 0f, sy = 0f, sz = 0f;
+        for (int i = 0; i < 4; i++) {
+            int idx = base + i;
+            Vector3f p = poseMatrix.transformPosition(
+                    ec.x[idx] + ec.nx[idx] * offset,
+                    ec.y[idx] + ec.ny[idx] * offset,
+                    ec.z[idx] + ec.nz[idx] * offset, tmp);
+            if (i == 0) {
+                x0 = p.x(); y0 = p.y(); z0 = p.z();
+            } else if (i == 1) {
+                x1 = p.x(); y1 = p.y(); z1 = p.z();
+            } else if (i == 2) {
+                x2 = p.x(); y2 = p.y(); z2 = p.z();
+            }
+            cx += p.x();
+            cy += p.y();
+            cz += p.z();
+            pose.last().transformNormal(ec.nx[idx], ec.ny[idx], ec.nz[idx], tmpN);
+            sx += tmpN.x();
+            sy += tmpN.y();
+            sz += tmpN.z();
+        }
+        float ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+        float bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+        float gx = ay * bz - az * by;
+        float gy = az * bx - ax * bz;
+        float gz = ax * by - ay * bx;
+        if (gx * sx + gy * sy + gz * sz < 0f) {
+            gx = -gx;
+            gy = -gy;
+            gz = -gz;
+        }
+        return OutlineRenderer.isFacingCamera(gx, gy, gz, cx * 0.25f, cy * 0.25f, cz * 0.25f, gui);
     }
 
     /**
@@ -425,7 +494,7 @@ final class GeoOutline {
             return false;
         }
         renderer.setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         float offset = thickness * OutlineRenderer.THICKNESS_SCALE * inflatePerThick;
         // 世界描边写深度:后推量必须 > 外扩壳沿法线的最大位移
         renderer.raiseWorldDepthPush(offset + 0.01f);
@@ -691,7 +760,7 @@ final class GeoOutline {
             return false;
         }
         this.renderer.setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = this.renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         // ⚠️ 外扩量与原版盔甲路径对齐(2026-11-01,用户实测"原版细、模组粗"):
         // 原版路径是绕部件中心放大壳 + uniform 自适应,有效外扩 = (scale-1)×refDiag =
         // thickness×THICKNESS_SCALE×ARMOR_INFLATE×ARMOR_REF_DIAG;本路径的顶点法线外扩
@@ -946,7 +1015,7 @@ final class GeoOutline {
             return false;
         }
         this.renderer.setOutlineAlphaBoost(2.0f);
-        int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+        int packedColor = this.renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
         // ⚠️ 外扩量与原版盔甲路径对齐(2026-11-01,用户实测"原版细、模组粗"):
         // 原版路径是绕部件中心放大壳 + uniform 自适应,有效外扩 = (scale-1)×refDiag =
         // thickness×THICKNESS_SCALE×ARMOR_INFLATE×ARMOR_REF_DIAG;本路径的顶点法线外扩

@@ -3,6 +3,201 @@
 ---
 ## v1.0.1
 
+### 改进:配置界面整理——跨分类搜索、拨动开关、依赖项置灰与缺失项补齐(2027-01-02)
+
+- **动机**:配置项已有 38 项、7 个分类,找单项要在分类间来回切换;布尔项原为
+  「<开启>/<关闭>」循环按钮,开/关只有文字差异;选中分类底色与面板几乎同色;
+  父开关关闭时子项仍可编辑,无法区分「当前生效」与「当前无效」。
+- **改动**:
+  - 顶部右侧搜索框(`EditBox`,Ctrl+F 聚焦,ESC 先清空再关界面,框内叉号清除):
+    输入即跨分类实时筛选(匹配配置键 / 中文名 / 英文名 / tooltip 说明文字;分类名
+    本身命中时整类展示),命中按所属分类插入分类标题行;无结果显示「未找到匹配的
+    设置项」;清空或点击任一分类退出搜索回到分类浏览;行装配抽到 `rebuildRows`
+    (分类切换与搜索筛选共用,移除旧行控件前先解除聚焦,避免按键送往旧控件);
+  - 新增 `ThemedToggle`(布尔配置拨动开关):开启 = 琥珀金边框/文字/轨道 + 滑块靠右,
+    关闭 = 暗灰边框/文字/轨道 + 滑块靠左,禁用态整体降灰;替换全部布尔行的
+    `ThemedCycleButton`(仅「多附魔取色」枚举行保留循环按钮);
+  - 分类侧栏选中态三重区分:提亮底色(`0xFF1F2735`)+ 琥珀金竖条 + 整体描边,
+    选中文字琥珀金;搜索模式下侧栏不显示选中态(点击任一分类 = 退出搜索并切换);
+  - 内容区新增标题行:当前分类名 + 项数(搜索模式为「搜索 “词”：N 项匹配」+ 分隔线),
+    行起始偏移常量 `CONTENT_HEADER`(滚动可视高度 / 滚动条上限同步);
+  - 行依赖置灰(`ROW_DEPS`):`pulseSpeed` ← `pulseEffect`、`rarityColors` ←
+    `enchantRarityAutoColor`、`taczFirstPersonThicknessScale` ← `taczCompat`、
+    `outlineOpacity` ← `Config.translucentModeActive()`;未满足时控件禁用、标签降灰、
+    tooltip 追加 `config.dep.<key>` 说明,父开关切换后下一帧自动生效(无需重建行);
+  - 补齐界面缺失项 `armorUniformExpand`(置于「通用 → 厚度」,复用已有 zh/en 文案,
+    默认值不变);
+  - 语言键新增:search.label / search.hint / search.results / search.empty /
+    content.count / dep.*(4 条),zh_cn 与 en_us 同步。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py --no-compile`
+  0 错误(Checkstyle 0 违规;38 个配置行语言键齐备,两语言各 137 项一致)。
+  **需实机确认**:打开配置界面核对——搜索“光影/厚度/outline”结果与分类标题、无结果
+  提示、清除叉号、ESC 先清空、Ctrl+F;布尔开关开/关观感;侧栏选中态;依赖置灰
+  (关闭呼吸脉动后脉动速度变灰;选择内置半透明轮廓后不透明度滑条恢复可拖);
+  「通用 → 厚度」新行位置;小窗口缩放(GUI Scale)下搜索框与标题/副标题不重叠。
+
+### 修复:3D 描边壳把背面/内部面也画出来(2027-01-02 反馈,面剔除)
+
+- **现象**:半透明轮廓包下,3D 物品(背包方块/手持方块)、盔甲(世界与 GUI 预览)等描边像
+  「物体外一层半透明保护层」并透出内部结构 —— 正/背/内部面全部叠加。
+- **根因**:所有描边 RenderType 均为 `NO_CULL`(扁平形状纹理需要双面),各 3D 壳发射器
+  (`renderVertexNormalExpand` / `renderPartInflated` 逐 cube 放大壳 / Geo / Lionfish 逐 cube /
+  BEWLR 捕获 v2 / TaCZ 逐 cube)把 6 个面全发射;仅世界穿戴盔甲有 `BackFaceCullConsumer`
+  (2027-01-02 倒置壳,只留**背向**相机面,方向与「只渲染可见面」相反),GUI 盔甲预览直接跳过过滤。
+- **改动(用户决策:统一只留朝向相机的面,所有轮廓包生效)**:
+  - 唯一判据 `OutlineRenderer.isFacingCamera(n, c, gui)`:世界相机空间 `dot(n,c) < 0`;
+    GUI 正交空间 `n.z > 0`(GameRenderer GUI ortho `setOrtho(0,w,h,0,1000,far)` +
+    modelview `10000-far` → pose z 越大越靠近观察者;库存方块 display `Rx(30)·Ry(225)`
+    验算 UP/NORTH/EAST = n.z>0);
+  - `BackFaceCullConsumer` → `FrontFaceCullConsumer`(包私有,语义翻转为只留朝相机面,
+    新增 `gui` 旗标;盔甲两遍法 recorder 只记录通过的朝相机面顶点);盔甲世界与 GUI 预览、
+    `renderEntityModelOutline`(鞘翅/投掷物/三叉戟/BEWLR Mojang Model)统一包裹;
+  - `renderVertexNormalExpand`(3D 物品世界/GUI/fallback)、`GeoOutline.writeGeoVertices`、
+    `LionfishOutline.renderLionfishCube`、`BewlrCapture` v2 立体段、`TaczGunOutline.emitCubeOutline`
+    按 quad/面判定,背向与朝内面不发射;法线统一经法线矩阵(`Pose.transformNormal`)变换;
+    Geo/Lionfish/BEWLR 用「几何法线 × 角点法线和」定向外法线;
+  - 工具:`check_outline_algorithm.py` 新增 `face-cull-rule` / `face-cull-use` 源码不变量
+    (+ 匹配器自检注入 `nz > 0f` → `nz < 0f`);`config/checkstyle/suppressions.xml` 同步存量
+    MethodLength 行号(BewlrCapture 1110/1186、GeoOutline 586/975、LionfishOutline 309);
+  - 限制:回退路径 `LionfishOutline.renderInflated` 与 `BewlrCapture` v1 不剔除;
+    扁平形状纹理 4 对角拷贝 / BEWLR 平坦捕获 v2.1 / 展示框薄片不剔除;几何/alpha/颜色/厚度/
+    深度后推/两遍法公式零改动。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误;
+  `python tools/verify_selftest.py` 11/11 通过且还原 0 错误;`python tools/check_outline_algorithm.py`
+  PASS(含 2 条新不变量,ok 66)。
+  **需实机确认**:半透明轮廓包下背包方块 / 背包小人盔甲 / 预览屏盔甲架 / 背包小人手持 3D 物品
+  只出现朝相机壳面环、无背面与内部叠加;实心模式观感不变;3D Armor 侧面被覆盖与网格细边
+  两项回归不复发;有/无光影各扫一遍。
+
+### 新增:内置轮廓包「半透明轮廓」——半透明渐隐风格改为可选包,默认恢复实心描边(2027-01-02)
+
+- **现象/动机**:1.0.x 起描边默认整体半透明(剪影外沿 50% → 向物品内侧 20% 渐隐,`outlineOpacity`
+  默认 50),1.0.1 修复渐隐后实机观感变成「物体外一层半透明保护层」;与 0.3.0 的实心描边是两种
+  不同风格,玩家需要自由切换(用户决策)。
+- **改动(半透明升格为内置轮廓包)**:
+  - 新增内置轮廓包条目 `_builtin_translucent`(显示名「内置 · 半透明轮廓」,轮廓包界面第三张
+    内置卡;内置展柜改单行三列紧凑竖排,卡片宽 < 96 时隐藏 mini 预览按钮防压住图标,
+    极小窗口外区高度 <= 0 时跳过外部区绘制/scissor);
+  - `Config.translucentModeActive()` 单点判定:仅选中 `_builtin_translucent` 时形状纹理走
+    半透明渐隐烘焙(`opacityQuantized()` = 1..10,消费 `outlineOpacity`;默认 50 → 外沿 0.5 /
+    内侧 0.2 = 1.0.1 逐值一致);其它任何条目(内置程序化 / RPG 虹灯 / 外部轮廓包 / 旧配置空值)
+    为实心 —— 形状纹理 alpha = 贴图原值(不乘系数不渐隐,`opacityQuantized()` 返回 0 哨兵,
+    `shapeTexture` 同时跳过渐隐距离场 BFS);`bakeShapeTexture` 渐隐分支加
+    `spec.opacityInner() > 0f` 双保险(不改渐隐公式行);
+  - 预览屏 `Kind.TRANSLUCENT` + `OutlineRenderer.markPreviewTranslucent`(ThreadLocal,
+    `clearPreview()` 统一清理):预览三张内置卡观感与卡片一致,与当前选中状态无关;
+  - 语言键:新增 `builtinTranslucent.name/desc`;`outlineOpacity` tooltip 改写为「仅选中内置
+    『半透明轮廓』时生效」并修正旧文案「外缘约 40%」为外沿 50% / 内侧 20%;`outlinePacks.tooltip`
+    补 `_builtin_translucent`;`preview.hint` 注明不透明度滑条仅半透明包生效;三张内置卡描述
+    精简至 2 行内;
+  - 附修:`OutlinePackSelectScreen` 图标读入 `ImageIO.getRGB`(ARGB)→ `NativeImage.setPixelRGBA`
+    (ABGR) 漏转换导致红蓝互换(与 AGENTS.md 3.5 事故 B 同源),内置/外部包图标统一经
+    `argbToAbgr` 转换(现有两张 1080 图标为浅紫粉系,视觉差异小);
+  - 新增内置卡图标 `builtin_translucent.png`(128×128 RGBA;导出脚本改为只导出这一张,
+    不覆盖两张 1080 美术图);
+  - `tools/check_outline_algorithm.py`:新增 `--solid` 实心模拟(0 哨兵)、`opacity-solid` 源码
+    不变量(含匹配器自检注入)与实心模式文案;`AGENTS.md` 3.5、`README.md`、
+    `docs/platform_body_zh.md` 同步,`docs/platform_body_en.md` 重生成。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误;
+  `python tools/check_outline_algorithm.py` PASS;`python tools/platform_body.py --check -o
+  docs/platform_body_en.md` exit 0。
+  **需实机确认**:默认实心描边;选「半透明轮廓」恢复半透明渐隐(GUI 扁平可见;盔甲/鞘翅/投掷物/
+  Geo/BEWLR/手持 3D 的 boost=2.0 路径 1.0.1 本就抬成实心,非回归);预览屏三张卡观感一致;
+  轮廓包界面常规/窄窗布局;图标颜色。
+
+### 修复:盔甲描边贴脸看有方形小格子(2027-01-02 反馈,两遍法)
+
+- **现象**:靠近穿戴 3D Armor 的盔甲观察时,轮廓区域内出现规则网格/方形小格子(薄板边缘细线)。
+- **根因**:3D Armor CEM 模型 97% 是零厚度薄板(头盔 62 盒里 60 块),拼接成盔甲表面;
+  逐薄板外扩壳的轮廓边落在本体表面上若干像素之前,本体后画时因为"壳更近"盖不住 → 每块
+  薄板都多一圈细边。只要轮廓仍写深度,任何深度比较都只能看到"更近的壳"而无法知道它
+  在整体 2D 剪影内部。
+- **新算法(两遍法,仅穿戴盔甲世界路径)**:
+  - 第一遍(HEAD,本体前):`COLOR_WRITE` 只写颜色不写深度 → 本体后画时无论壳多近都
+    直接覆盖它(无深度记录) → 内部所有薄板缝自然消失,只剩整体 2D 剪影环;同时用
+    `ArmorSealRecorder` 记录已通过的背面壳顶点。
+  - 第二遍(新 `HumanoidArmorLayerMixin` `renderArmorPiece` RETURN):把记录顶点回放到
+    `DEPTH_WRITE` 只写深度 RenderType → 仅给仍可见的外轮廓环补深度,水面/云层/光影合成
+    遮挡行为与旧版一致。无额外模型遍历/剔除开销。
+  - 兼容:自定义 shader 路径新增只写颜色/只写深度 RT 缓存;光影 fallback 路径第一遍
+    `COLOR_WRITE` + 第二遍用原版 cutout 实体程序(alpha 丢弃避免透明区域写脏深度);
+    旧轮廓包 shader 无 OutlineDepthWrite(无 alpha 丢弃)时退回单遍 COLOR_WRITE。
+  - 校验:新缓存已登记 `invalidateCaches`;mixin 入口 `cancelArmorSeal()` 清理异常
+    中途退出残留。
+- **修复:两遍法回归(远处整盔甲冒方格,同日反馈)** —— 盔甲本体顶点在实体共享缓冲里是
+  延迟 flush 的(非固定 RenderType 共用一个 builder,`endLastBatch()` 前未上屏):
+  原版第二遍在 RETURN 直接写深度,既没先用 `endLastBatch()` 把本体 flush 上屏,
+  又因深度 RT 未登记世界后推而与共面零厚度薄板本体 z-fighting → 远处整片盔甲冒方格。
+  修正:RETURN 先调 `BufferSource.endLastBatch()` 让本体上屏,再恢复第一遍壳位移抬高的
+  视线后推量(`armorSealDepthPush`)重放深度 RT(深度 RT 登记入 `worldDepthWriteTypes`,
+  经 DepthPushConsumer 推到本体后方);非 `BufferSource` 包装缓冲时放弃补写。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误。
+  **需实机确认**:贴脸看 3D Armor 盔甲无网格细边;远处整盔甲无方格;背后是天空/水面时轮廓不被盖掉。
+
+### 修复:3D Armor 盔甲侧面被描边覆盖(2027-01-02 反馈,背面轮廓壳算法)
+
+- **现象**:装 3D Armor + EMF CEM 后,玩家盔甲侧面整片只剩描边色,看不到盔甲本体颜色。
+- **根因**:旧算法依赖「深度后推」隐藏壳的朝相机面 —— 旧实现把放大壳正/背两面全发射,
+  先画后靠本体后画的深度覆盖壳中心;后推量 `raiseWorldDepthPushForShell` 按 pose 矩阵 +
+  立方体几何估算,遇到 EMF CEM 自定义 Cube(`EMFCube` 内部缩放/多小 cube)或贴脸视角会
+  低估 → 壳的朝相机面比本体更近 → 整片盖住盔甲。
+- **新算法(inverted hull / 背面轮廓壳)**:`OutlineRenderer.BackFaceCullConsumer` 在盔甲
+  世界描边顶点进入缓冲前缓冲每个 quad,按「面法线 · 面位置」判定(顶点与法线均为相机
+  空间,相机在原点):朝向相机的壳面直接丢弃,只写背向相机的壳面。背向面外扩只会更远,
+  本体后画必能覆盖,不再依赖后推量精确估算;剪影外沿仍由背面壳外扩边形成等宽描边环,
+  缓存/纹理/颜色/厚度公式零改动。GUI 预览(`isInGuiRender`)不过滤(顶点非相机空间,且
+  GUI 不写深度本就由本体覆盖)。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误
+  (Checkstyle 0 违规 + 铁律扫描通过);`tools/check_outline_algorithm.py` PASS。
+  **需实机确认**:夜间/LOD 下看 3D Armor 侧面能看到盔甲纹理,同时剪影外沿描边环仍完整。
+
+### 新增:光影下描边「发光强度」滑条 `outlineGlowStrength`(2027-01-01)
+
+- **动机**:开启光影后描边过曝刺眼 —— emissive 通道 (`entity_translucent_emissive`) 被 Iris
+  映射到光影包的发光程序,由光影包按像素亮度叠加泛光/曝光;此前只有按物品亮度自动压暗的
+  开关 `outlineExposureReduce`,没有手动可调的亮度旋钮。
+- **改动**:新增配置 `outlineGlowStrength` (double,0.1~1.0,默认 1.0;配置界面「光影兼容」页滑条,
+  步进 0.05) + `OutlineRenderer.glowTinted(argb)`:仅光影兼容的<b>世界自发光通道</b>
+  (`needVanillaShaderFallback()` 且 `irisEmissiveFallback` 开启,非 GUI)把描边顶点色 RGB
+  乘以该系数 (alpha 不变 → 色相、透明度不变)。只在各条 fallback 路径的顶点色注入
+  (扁平形状/手持 3D/盔甲/鞘翅投掷物/Geo/Lionfish 逐 cube/BEWLR 捕获/TACZ),
+  <b>不烘进形状纹理</b> → ShapeKey 与发光强度无关,拖动即时生效、不重烘纹理。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`python tools/verify.py` 0 错误
+  (编译 + Checkstyle + 铁律扫描 + zh/en 语言键 37 行齐备);`check_outline_algorithm.py` PASS。
+  **需实机确认**:开光影把滑条拖到 0.5 左右描边泛光变弱、色相不变;GUI 与无光影描边不受影响。
+
+### 优化:RPG 虹灯 —— OKLCh 极光色环 + 沿长度空间彩虹 + 流动(2027-01-01 起,2027-01-02 反馈修订)
+
+- **反馈与动机**:① 旧 HSB 全饱和彩虹黄/绿/青过曝、蓝偏暗(sRGB luma 跨度 0.856);
+  ② 第一版极光色环(L 0.63~0.78 + 10% 亮度呼吸)实机后「轮廓有时突然亮一下」;
+  ③ 想要「同一件武器上同时看到多种颜色」—— 像彩虹那样沿武器长度变化。
+- **最终实现**:
+  - **色环**(`ColorResolver.RAINBOW_RING`,与 `outline.fsh` 同表逐值一致):10 个 OKLCh 关键点
+    品红→橙→金→黄绿(快掠, 占 4% 圈长)→薄荷→青→天蓝→靛蓝→紫→品红;关键点彩度按
+    「该色相在 sRGB 色域内可用最大彩度」取比例(离线固化);**L 拉平到 0.685~0.72**、
+    **去掉亮度呼吸**(修 ②),整圈 sRGB luma 跨度 0.856 → 0.087;
+    关键点间线性插值 (hue, L, C) → OKLCh→sRGB,越色域按 0.90 降彩度重试(不硬钳通道);
+  - **空间彩虹渐变(③)**:`spatial = (u + 1 - v) / 2`(剑/工具贴图 = 剑柄→剑尖),沿长度铺满
+    1 圈色环;`hue = 相位 + spatial * RAINBOW_SPREAD(1.0)`;
+    - 无光影(GPU):`outline.fsh` 新增 **EffectMode=2**,`RainbowParams`(x=相位, y=圈数)
+      由 `OutlineRenderer.setEffectUniforms` 喂入;`outline.json` 补声明;
+    - 光影 fallback(只能用顶点色):`OutlineBufferSource.getBuffer` 套
+      `RainbowGradientConsumer` —— 重写 8 参 `addVertex` 按 uv 同公式改写顶点色
+      (原版 `ModelPart.Cube.compile` 与 TaCZ `BedrockCubeBox.compile` 都走该重载 →
+      盔甲/鞘翅/投掷物/Geo/Lionfish/TACZ/BEWLR 全覆盖);链式写入路径拿不到 uv 不改;
+    - CPU 侧新增 `rainbowPhaseAt` / `rainbowSpatialOffset` / `rainbowColorAtPhase` /
+      `rainbowColorAtUv` + 512 项 `RAINBOW_LUT`(逐顶点查表,不重算 OKLCh);
+      `rainbowColorAt` 保留为单色回退(旧覆盖包/不支持 effect 时同源)。
+  - **流动/错落**:相位 = 时间相位 × 物品速度(0.88~1.12) + 物品相位,叠 `0.02*sin(4pi*u)`
+    缓动(单调不倒流);同屏物品既不同色也不同速。
+- **不变**:`RAINBOW_PERIOD_MS`=5000、`rainbowColorAt(itemId[, timeMs])` 签名、`itemPhase`
+  结果不变;无新增配置项;`hsbToRgb` 删除(无引用)。
+- **验证**:`gradlew.bat compileJava` BUILD SUCCESSFUL;`tools/verify.py --no-compile` 0 错误;
+  离线采样(独立 Java/Python 复刻)luma 跨度 0.087、无越色域/NaN、相邻步无跳变;
+  TaCZ jar 反编译确认 `BedrockCubeBox.compile` 走 8 参 `addVertex`。
+  **需实机确认**:① 武器描边沿长度同时多色并缓慢流动;② 不再有整条描边突然变亮;
+  ③ 光影下同样渐变;④ 预览屏(无 EffectMode 的 previewShader)靠顶点色也应显示渐变。
+
 ### 修复:3D Armor 盔甲描边在玩家转动时冒到装备本体之上(2027-01-01 反馈)
 
 - **现象**:装 3D Armor 后,装备表层描边随玩家/视角转动时有出现,盖在装备本体之上

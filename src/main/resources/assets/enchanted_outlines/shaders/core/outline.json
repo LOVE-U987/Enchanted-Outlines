@@ -114,6 +114,12 @@
             "type": "float",
             "count": 4,
             "values": [ 0.303, 1.0, 8.33, 400.0 ]
+        },
+        {
+            "name": "RainbowParams",
+            "type": "float",
+            "count": 4,
+            "values": [ 0.0, 1.0, 0.0, 0.0 ]
         }
     ]
 }

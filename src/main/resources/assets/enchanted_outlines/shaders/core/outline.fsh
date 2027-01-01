@@ -22,6 +22,8 @@ uniform vec4 EffectColor2;
 uniform vec4 EffectColor3;
 // x=星符命中率(0..1) y=星符尺寸倍率 z=闪烁周期(秒) w=palette 循环周期(tick)
 uniform vec4 EffectParams;
+// 极光虹灯 shader 参数(EffectMode=2):x=相位(0..1) y=空间展开圈数
+uniform vec4 RainbowParams;
 
 out vec4 fragColor;
 
@@ -151,6 +153,75 @@ vec3 effectStarfield(float ticks) {
     return clamp(col, 0.0, 1.0);
 }
 
+// ==================== 效果系统:极光虹灯(effect mode=2) ====================
+// 关键点与 CPU 端 ColorResolver.RAINBOW_RING 逐值一致(GPU/CPU 同色):
+// (u 位置, OKLCh 色相角度, OKLab L, 彩度 C)。品红→橙→金→黄绿(快掠)→薄荷→青
+// →天蓝→靛蓝→紫→品红;L 拉平 0.685~0.72(整圈亮度均匀,不突然刺眼)。
+const int RAINBOW_POINTS = 10;
+const vec4 RAINBOW_RING[RAINBOW_POINTS] = vec4[RAINBOW_POINTS](
+    vec4(0.00, -30.0, 0.700, 0.3140),
+    vec4(0.10, 40.0, 0.715, 0.1751),
+    vec4(0.16, 70.0, 0.720, 0.1482),
+    vec4(0.20, 130.0, 0.700, 0.1696),
+    vec4(0.28, 165.0, 0.700, 0.1399),
+    vec4(0.42, 200.0, 0.700, 0.1131),
+    vec4(0.56, 240.0, 0.690, 0.1581),
+    vec4(0.70, 272.0, 0.685, 0.1656),
+    vec4(0.85, 305.0, 0.690, 0.2053),
+    vec4(1.00, 330.0, 0.700, 0.3140)
+);
+
+float rainbowLinToSrgb(float v) {
+    v = max(v, 0.0);
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+// OKLCh → sRGB;inGamut=false 表示超出 sRGB 色域(调用方降彩度重试)
+vec3 rainbowOklchToRgb(float l, float c, float hueDeg, out bool inGamut) {
+    float rad = radians(hueDeg);
+    float a = c * cos(rad);
+    float b = c * sin(rad);
+    float ll = l + 0.3963377774 * a + 0.2158037573 * b;
+    float mm = l - 0.1055613458 * a - 0.0638541728 * b;
+    float ss = l - 0.0894841775 * a - 1.2914855480 * b;
+    float lc = ll * ll * ll;
+    float mc = mm * mm * mm;
+    float sc = ss * ss * ss;
+    float r = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc;
+    float g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc;
+    float bl = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc;
+    inGamut = min(r, min(g, bl)) >= -0.0001 && max(r, max(g, bl)) <= 1.0001;
+    return vec3(rainbowLinToSrgb(r), rainbowLinToSrgb(g), rainbowLinToSrgb(bl));
+}
+
+// 极光色环取色(u 自动回绕):关键点间线性插值 (hue, L, C),越色域降彩度重试
+vec3 rainbowRing(float u) {
+    u = fract(u);
+    vec4 a = RAINBOW_RING[0];
+    vec4 b = RAINBOW_RING[RAINBOW_POINTS - 1];
+    for (int i = 0; i < RAINBOW_POINTS - 1; i++) {
+        if (u <= RAINBOW_RING[i + 1].x) {
+            a = RAINBOW_RING[i];
+            b = RAINBOW_RING[i + 1];
+            break;
+        }
+    }
+    float t = (u - a.x) / (b.x - a.x);
+    float hue = mix(a.y, b.y, t);
+    float l = mix(a.z, b.z, t);
+    float c = mix(a.w, b.w, t);
+    bool ok = false;
+    vec3 rgb = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+        rgb = rainbowOklchToRgb(l, c, hue, ok);
+        if (ok) {
+            return rgb;
+        }
+        c *= 0.90;
+    }
+    return rainbowOklchToRgb(l, 0.0, hue, ok);
+}
+
 void main() {
     vec4 texel = texture(Sampler0, texCoord0);
     // 描边核心:贴图 alpha 提供形状遮罩,alpha 经 vertexColor.a 与 boost 强化;
@@ -168,8 +239,16 @@ void main() {
         discard;
     }
 
-    // 效果系统:mode=1 → 星空(颜色程序化,顶点色仅提供 alpha);
+    // 效果系统:mode=2 → 极光虹灯(空间彩虹渐变 + 流动,颜色程序化,顶点色仅 alpha);
+    // mode=1 → 星空(颜色程序化,顶点色仅提供 alpha);
     // mode=0 → 下方原路径(行为与无效果时逐位一致)。
+    if (EffectMode == 2) {
+        // 空间坐标 = uv 对角投影:扁平物品 u-v 即剑柄→剑尖方向(整件武器铺满一圈)。
+        float spatial = (texCoord0.x + (1.0 - texCoord0.y)) * 0.5;
+        vec3 col = rainbowRing(RainbowParams.x + spatial * RainbowParams.y);
+        fragColor = vec4(col, a) * ColorModulator;
+        return;
+    }
     if (EffectMode == 1) {
         float ticks = GameTime * 24000.0;
         fragColor = vec4(effectStarfield(ticks), a) * ColorModulator;

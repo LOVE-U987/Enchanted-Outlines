@@ -8,13 +8,15 @@
     assets/enchanted_outlines/textures/outlinepack_icon/builtin_procedural.png
     assets/enchanted_outlines/textures/builtin_rpg_rainbow.png
 
-本工具把「程序绘制的原图」导出成 PNG，作为资源包覆盖的底稿。
+本工具导出「程序绘制的兜底原图」为 PNG。
 
 📁 权威副本（随 JAR 打包）位于：
     src/main/resources/assets/enchanted_outlines/textures/outlinepack_icon/
-        builtin_procedural.png
-        builtin_rpg_rainbow.png
-本工具默认就写到这个目录。
+        builtin_translucent.png
+⚠️ 2027-01-02 起：本脚本**只导出 `builtin_translucent.png`**（半透明轮廓卡 128×128 RGBA
+兜底图）。`builtin_procedural.png`（1080×1080 RGB）与 `builtin_rpg_rainbow.png`（1071×1080 RGBA）
+是 1080 美术图、不由本脚本生成，**脚本不得覆盖它们**。旧函数 build_builtin_icon /
+build_rainbow_icon 仅保留作美术底稿参考，不参与导出。
 
 ⚠️ 通道打包：Java 侧调用 `NativeImage.setPixelRGBA(x, y, argb)`，该 API 收的是
 **ABGR** 打包值（低字节=R，次低=G，第三=B，最高=A）。源码里若写成 RGB 序的
@@ -48,6 +50,12 @@ BUILTIN_BASE_B_ABGR = 0xFF201414
 # ── RPG 虹灯卡（HSB 彩虹环 + 暗色内盘）──────────────────────────
 RAINBOW_CENTER_ABGR = 0xFF181C22
 RAINBOW_BG_ABGR = 0xFF241E2E
+
+# ── 半透明轮廓卡（金色 #E0A54F 渐隐环：内 α=0.5 → 外 α=0.2）────────
+TRANSLUCENT_RING_INNER = 30.0
+TRANSLUCENT_RING_OUTER = 60.0
+TRANSLUCENT_CENTER_ABGR = 0xFF1C212B
+TRANSLUCENT_BG_ABGR = 0xFF0A0D12
 
 
 def _abgr_to_rgba(abgr: int) -> tuple[int, int, int, int]:
@@ -91,8 +99,66 @@ def hsb_to_rgb(hue: float, saturation: float, brightness: float) -> int:
     )
 
 
+def translucent_pixel_abgr(dist: float) -> int:
+    """半透明轮廓兜底图标单像素（与 Java OutlinePackSelectScreen.translucentIconPixel 同公式）。
+
+    :param dist: 到图标中心的像素距离
+    :return: ABGR 打包像素
+    """
+    if TRANSLUCENT_RING_INNER < dist < TRANSLUCENT_RING_OUTER:
+        t = (dist - TRANSLUCENT_RING_INNER) / (TRANSLUCENT_RING_OUTER - TRANSLUCENT_RING_INNER)
+        # Java Math.round(double) = floor(v + 0.5)（Python round 为银行家舍入，不可直接用）
+        alpha = int(math.floor(255.0 * (0.5 - 0.3 * t) + 0.5))
+        return (alpha << 24) | (0x4F << 16) | (0xA5 << 8) | 0xE0
+    if dist <= TRANSLUCENT_RING_INNER:
+        return TRANSLUCENT_CENTER_ABGR
+    return TRANSLUCENT_BG_ABGR
+
+
+def build_translucent_icon() -> Image.Image:
+    """半透明轮廓卡：金色渐隐环 + 暗内盘/暗底（与 Java 兜底实现同公式）。"""
+    img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    px = img.load()
+    cx = SIZE // 2
+    cy = SIZE // 2
+    for y in range(SIZE):
+        for x in range(SIZE):
+            dx = x - cx
+            dy = y - cy
+            dist = math.sqrt(dx * dx + dy * dy)
+            px[x, y] = _abgr_to_rgba(translucent_pixel_abgr(dist))
+    return img
+
+
+def _argb_to_abgr(argb: int) -> int:
+    """复刻 Java OutlinePackSelectScreen.argbToAbgr（ImageIO getRGB ARGB → NativeImage ABGR）。
+
+    :param argb: ARGB 打包值
+    :return: ABGR 打包值
+    """
+    return (argb & 0xFF000000) | ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF)
+
+
+def selftest_translucent(icon: Image.Image) -> None:
+    """资源路径自检：PNG 像素经 getRGB(ARGB) → argbToAbgr 后与 Java 兜底像素逐点一致。
+
+    :param icon: build_translucent_icon() 的产物
+    :raises AssertionError: 存在不一致像素
+    """
+    half = SIZE // 2
+    for y in range(SIZE):
+        for x in range(SIZE):
+            r, g, b, a = icon.getpixel((x, y))
+            argb = (a << 24) | (r << 16) | (g << 8) | b
+            dx = x - half
+            dy = y - half
+            expected = translucent_pixel_abgr(math.sqrt(dx * dx + dy * dy))
+            if _argb_to_abgr(argb) != expected:
+                raise AssertionError(f"像素({x},{y}) 资源路径与 Java 兜底不一致")
+
+
 def build_builtin_icon() -> Image.Image:
-    """内置算法卡：暗底扫描线 + 金环（与 Java 实现同坐标公式）。"""
+    """旧版程序图：暗底扫描线 + 金环（仅供美术底稿参考，不参与导出）。"""
     img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
     px = img.load()
     half = SIZE // 2
@@ -111,7 +177,7 @@ def build_builtin_icon() -> Image.Image:
 
 
 def build_rainbow_icon() -> Image.Image:
-    """RPG 虹灯卡：HSB 彩虹环 + 暗色内盘（与 Java 实现同坐标公式）。"""
+    """旧版程序图：HSB 彩虹环 + 暗色内盘（仅供美术底稿参考，不参与导出）。"""
     img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
     px = img.load()
     cx = SIZE // 2
@@ -149,9 +215,12 @@ def main() -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # 只导出半透明轮廓卡（两张 1080 美术图不由本脚本生成，禁止覆盖）
+    icon = build_translucent_icon()
+    selftest_translucent(icon)
+    print("自检通过：资源路径 ARGB→ABGR 与 Java 兜底逐像素一致")
     targets = {
-        "builtin_procedural.png": build_builtin_icon(),
-        "builtin_rpg_rainbow.png": build_rainbow_icon(),
+        "builtin_translucent.png": icon,
     }
     for name, img in targets.items():
         path = out_dir / name

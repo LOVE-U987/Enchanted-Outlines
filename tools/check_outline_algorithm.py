@@ -320,9 +320,11 @@ class SimParams:
     :param color: 描边色 (R, G, B)
     :param thickness: 描边厚度（相对物品宽度）
     :param mix_strength: 混色强度 0..100（仅光影 fallback 世界路径生效）
-    :param opacity: 描边不透明度 10..100（内缘；外缘 = 内缘 × 0.4）
+    :param opacity: 描边不透明度 10..100（剪影外沿；向物品内侧渐隐到 值 × 0.4；仅 translucent）
     :param binary_alpha: true = 展示框硬切（alpha 二值化）
     :param reduce: true = 按贴图平均亮度压暗（独立纹理路径；扁平路径恒 false）
+    :param translucent: true = 半透明渐隐风格（内置轮廓包「半透明轮廓」）；
+                        false = 实心（alpha = 贴图原值，不乘系数不渐隐，命令行 --solid）
     """
 
     color: tuple[int, int, int] = DEFAULT_COLOR
@@ -331,6 +333,7 @@ class SimParams:
     opacity: float = 50.0
     binary_alpha: bool = False
     reduce: bool = False
+    translucent: bool = True
 
     def mix_q(self) -> int:
         """混色强度量化档位（0..10，10% 一档）。
@@ -340,10 +343,12 @@ class SimParams:
         return int(java_round(max(0.0, min(100.0, self.mix_strength)) / 10.0))
 
     def opacity_q(self) -> int:
-        """不透明度量化档位（1..10，10% 一档）。
+        """不透明度量化档位（0..10，10% 一档）：0 = 实心哨兵（非半透明轮廓包）。
 
         :return: 量化后的整数档位
         """
+        if not self.translucent:
+            return 0
         return int(java_round(max(10.0, min(100.0, self.opacity)) / 10.0))
 
 
@@ -575,8 +580,8 @@ def _baked_alpha(a: int, dist: int, mix_range: float, inner: float, outer: float
     :param a: 源 alpha
     :param dist: 渐隐距离（轮廓边缘=0，向物品内部递增）
     :param mix_range: 距离场影响半径
-    :param inner: 内缘不透明度
-    :param outer: 外缘不透明度
+    :param inner: 剪影外沿不透明度（0 = 实心，不渐隐）
+    :param outer: 内侧不透明度
     :param binary: true = 硬切二值化
     :return: 烘焙后 alpha 0..255
     """
@@ -584,6 +589,8 @@ def _baked_alpha(a: int, dist: int, mix_range: float, inner: float, outer: float
         return 0xFF if a >= BINARY_ALPHA_MIN else 0
     if a <= 0:
         return 0
+    if inner <= 0.0:
+        return a  # 实心风格：不乘系数、不渐隐（贴图原 alpha）
     fade = min(1.0, dist / mix_range)
     k = inner + (outer - inner) * fade
     return java_round(a * k)
@@ -1300,8 +1307,10 @@ def _alpha_check(tex: TextureData, params: SimParams, baked: BakedShape) -> Chec
     if params.binary_alpha:
         return Check("alpha-formula", "ok",
                      f"硬切 alpha：阈值 {BINARY_ALPHA_MIN}，非透明像素 alpha=255")
+    if baked.opacity_inner <= 0.0:
+        return Check("alpha-formula", "ok", "实心风格：alpha = 贴图原值，不乘系数、不渐隐")
     return Check("alpha-formula", "ok",
-                 f"alpha 渐隐：内缘 {baked.opacity_inner:.2f} / 外缘 {baked.opacity_outer:.2f}"
+                 f"alpha 渐隐：外沿 {baked.opacity_inner:.2f} / 内侧 {baked.opacity_outer:.2f}"
                  f"（距离场半径 {baked.mix_range:.1f} texel）")
 
 
@@ -1494,6 +1503,16 @@ SOURCE_INVARIANTS: tuple[Invariant, ...] = (
     Invariant("opacity-outer", "opacityOuter = spec.opacityInner() * 0.4f（外缘 40%）",
               (r"opacityOuter\s*=\s*spec\.opacityInner\(\)\s*\*\s*0\.4f",),
               method="bakeShapeTexture"),
+    Invariant("opacity-solid", "opacityQuantized 非半透明风格返回 0(实心哨兵：alpha = 贴图原值)",
+              (r"if\s*\(\s*!\s*translucentStyleActive\s*\(\s*\)\s*\)\s*\{\s*return\s+0\s*;",),
+              method="opacityQuantized"),
+    Invariant("face-cull-rule", "3D 描边壳面剔除判据：GUI 正交空间 nz > 0f；世界相机空间 dot(n,c) < 0f",
+              (r"return\s+gui\s*\?\s*nz\s*>\s*0f\s*:\s*"
+               r"nx\s*\*\s*cx\s*\+\s*ny\s*\*\s*cy\s*\+\s*nz\s*\*\s*cz\s*<\s*0f\s*;",),
+              method="isFacingCamera"),
+    Invariant("face-cull-use", "renderVertexNormalExpand 必须调用 isFacingCamera(（3D 壳不允许回退成全 quad 发射）",
+              (r"isFacingCamera\s*\(",),
+              method="renderVertexNormalExpand"),
     Invariant("alpha-fade", "alpha 渐隐：fade=min(1, fadeDist/mixRange)，a=round(a*k)",
               (r"fade\s*=\s*Math\.min\s*\(\s*1f\s*,\s*fadeDist\s*/\s*spec\.mixRange\(\)\s*\)",
                r"a\s*=\s*Math\.round\s*\(\s*a\s*\*\s*k\s*\)"),
@@ -2117,6 +2136,9 @@ def _selftest_invariant_matcher() -> Check:
         ("mix-cap-const", r"HUE_MIX_STRENGTH_MAX\s*=\s*0\.70f", "HUE_MIX_STRENGTH_MAX = 0.95f"),
         ("pack-pure", r"\(b\s*<<\s*16\)\s*\|\s*\(g\s*<<\s*8\)\s*\|\s*r",
          "(r << 16) | (g << 8) | b"),
+        ("opacity-solid", r"!\s*translucentStyleActive\s*\(\s*\)\s*\)\s*\{\s*return\s+0\s*;",
+         "!translucentStyleActive()) { return 1;"),
+        ("face-cull-rule", r"gui\s*\?\s*nz\s*>\s*0f", "gui ? nz < 0f"),
     )
     inv_by_id = {inv.id: inv for inv in SOURCE_INVARIANTS}
     missed: list[str] = []
@@ -2282,11 +2304,14 @@ def render_texture_text(res: TextureResult, show_ascii: bool) -> list[str]:
     """
     tex = res.texture
     lines = [f"── 贴图：{_rel(tex.path)}  {tex.width}×{tex.height}（原图 {tex.source_size[0]}×{tex.source_size[1]}）"]
+    opacity_text = (f"不透明度 {res.params.opacity:g}% "
+                    f"(外沿 {res.baked.opacity_inner:.2f}/内侧 {res.baked.opacity_outer:.2f})"
+                    if res.params.translucent
+                    else "实心风格（贴图原 alpha，不渐隐）")
     lines.append(
         f"  参数：描边色 {hex_of(res.params.color)} · 厚度 {res.params.thickness:g} · "
         f"平移 {res.comp.dx:.2f}×{res.comp.dy:.2f} texel · 混色 {res.params.mix_strength:g}% "
-        f"(档 {res.params.mix_q()}) · 不透明度 {res.params.opacity:g}% "
-        f"(内 {res.baked.opacity_inner:.2f}/外 {res.baked.opacity_outer:.2f}) · "
+        f"(档 {res.params.mix_q()}) · {opacity_text} · "
         f"硬切 {'是' if res.params.binary_alpha else '否'} · 压暗 {'是' if res.params.reduce else '否'}"
     )
     info = tex.png_info
@@ -2414,7 +2439,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--color", default=None, help="描边色 RRGGBB（默认读 Config.defaultColor，回退 FFC0CB）")
     parser.add_argument("--thickness", type=float, default=1.0, help="描边厚度（默认 1.0）")
     parser.add_argument("--mix", type=float, default=0.0, help="混色强度 0..100（默认 0 = 纯色）")
-    parser.add_argument("--opacity", type=float, default=50.0, help="描边不透明度 10..100（默认 50）")
+    parser.add_argument("--opacity", type=float, default=50.0,
+                        help="描边不透明度 10..100（默认 50；仅半透明风格生效，--solid 时忽略）")
+    parser.add_argument("--solid", action="store_true",
+                        help="实心风格模拟（非半透明轮廓包：alpha = 贴图原值，不乘系数不渐隐）")
     parser.add_argument("--binary", action="store_true", help="硬切 alpha（展示框 FIXED 形状纹理二值化）")
     parser.add_argument("--reduce", action="store_true", help="按贴图平均亮度压暗（独立纹理路径）")
     parser.add_argument("--ascii", action="store_true", help="强制输出 ASCII 轮廓网格（多张时默认只输出摘要）")
@@ -2463,7 +2491,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         color = _default_color()
     args.sim_params = SimParams(color=color, thickness=args.thickness, mix_strength=args.mix,
-                                opacity=args.opacity, binary_alpha=args.binary, reduce=args.reduce)
+                                opacity=args.opacity, binary_alpha=args.binary, reduce=args.reduce,
+                                translucent=not args.solid)
     args.ascii_size = 0 if args.no_ascii else max(8, args.ascii_size)
 
     try:

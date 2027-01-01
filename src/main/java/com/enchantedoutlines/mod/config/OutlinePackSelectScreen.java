@@ -30,9 +30,9 @@ import net.minecraft.util.Mth;
 
 /**
  * 轮廓包选择界面(v0.3.1 round 2,2026-12-06 图标优先改版):
- * <b>内置效果展柜</b>(固定顶部,两张大卡 = 程序化轮廓 / RPG 虹灯,卡内以
- * <b>包图标</b>为主视觉 —— 内置卡用 JAR 资源图标(可被资源包覆盖),右上角
- * 「预览」小按钮)+ <b>外部轮廓包列表</b>(紧凑行:图标 + 名称 + 描述一行,
+ * <b>内置效果展柜</b>(固定顶部,三张单行卡 = 程序化轮廓 / 半透明轮廓 / RPG 虹灯,
+ * 卡片紧凑竖排:包图标在上、名称与描述在下 —— 内置卡用 JAR 资源图标(可被资源包覆盖),
+ * 右上角「预览」小按钮)+ <b>外部轮廓包列表</b>(紧凑行:图标 + 名称 + 描述一行,
  * 行尾「预览」小按钮,宽屏双列)。
  * <p>
  * 交互:卡片/行点击选择(单选,点击已选中项 = 回到内置程序化轮廓);卡/行上的
@@ -51,7 +51,11 @@ public class OutlinePackSelectScreen extends Screen {
     // ==================== 布局(双区展柜) ====================
     private static final int BUILTIN_TOP = 44;
     private static final int BUILTIN_CARD_HEIGHT = 94;
-    private static final int BUILTIN_ICON = 64;
+    private static final int BUILTIN_ICON = 40;
+    /** 内置卡数量(程序化轮廓 / 半透明轮廓 / RPG 虹灯;卡列表前几张为内置)。 */
+    private static final int BUILTIN_COUNT = 3;
+    /** 窄窗守卫生效阈值:卡片宽 < 96 时 mini「预览」按钮会压住 40px 图标 → 不绘制按钮。 */
+    private static final int BUILTIN_PREVIEW_MIN_CARD_W = 96;
     /** 卡/行 mini「预览」按钮尺寸。 */
     private static final int PREVIEW_BTN_W = 40;
     private static final int PREVIEW_BTN_H = 16;
@@ -79,8 +83,11 @@ public class OutlinePackSelectScreen extends Screen {
     /** 内置 RPG 虹灯包的特殊名(不可能与文件夹重名)。 */
     private static final String BUILTIN_RAINBOW = Config.BUILTIN_RPG_RAINBOW;
 
+    /** 内置半透明轮廓包的特殊名(不可能与文件夹重名)。 */
+    private static final String BUILTIN_TRANSLUCENT = Config.BUILTIN_TRANSLUCENT;
+
     /** 卡片类型(评审 #4:kind 字段替代 name 字符串比较,供预览屏分流)。 */
-    private enum Kind { BUILTIN, RAINBOW, EXTERNAL }
+    private enum Kind { BUILTIN, TRANSLUCENT, RAINBOW, EXTERNAL }
 
     /**
      * 卡片数据(不可变)。
@@ -120,6 +127,7 @@ public class OutlinePackSelectScreen extends Screen {
     /** 内置卡程序图标(主菜单等无法实时预览时的降级显示)。 */
     private ResourceLocation builtinIconId;
     private ResourceLocation rainbowIconId;
+    private ResourceLocation translucentIconId;
 
     public OutlinePackSelectScreen(Screen parent) {
         super(Component.translatable(PREFIX + "title"));
@@ -163,6 +171,10 @@ public class OutlinePackSelectScreen extends Screen {
         list.add(new Card(BUILTIN_NAME,
                 Component.translatable(PREFIX + "builtin.desc").getString(),
                 null, null, Kind.BUILTIN));
+        // 内置半透明轮廓包(2027-01-02):半透明渐隐风格从全局配置升格为风格内置包
+        list.add(new Card(BUILTIN_TRANSLUCENT,
+                Component.translatable(PREFIX + "builtinTranslucent.desc").getString(),
+                null, null, Kind.TRANSLUCENT));
         // 内置 RPG 虹灯包(v0.3.1):配置开关升格为可选内置包,预览屏逐帧变色
         list.add(new Card(BUILTIN_RAINBOW,
                 Component.translatable(PREFIX + "builtinRainbow.desc").getString(),
@@ -178,11 +190,13 @@ public class OutlinePackSelectScreen extends Screen {
                     icon, candidate.path(), Kind.EXTERNAL));
         }
         registerBuiltinIcon();
+        registerTranslucentIcon();
         registerRainbowIcon();
         this.cards = List.copyOf(list);
-        for (int i = 2; i < this.cards.size(); i++) {
+        for (int i = BUILTIN_COUNT; i < this.cards.size(); i++) {
             // 外部包纹理 id 用序号而非包名:中文/大写/空格包名拼进 ResourceLocation 路径会抛异常
-            registerIcon(this.cards.get(i), Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/external_" + (i - 2)));
+            registerIcon(this.cards.get(i),
+                    Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/external_" + (i - BUILTIN_COUNT)));
         }
         clampScroll();
     }
@@ -222,6 +236,54 @@ public class OutlinePackSelectScreen extends Screen {
         } catch (Exception e) {
             EnchantedOutlines.LOGGER.warn("[OutlinePackSelect] 内置算法图标生成失败: {}", e.getMessage());
         }
+    }
+
+    /** 内置半透明轮廓包图标:优先打包资源 PNG,资源缺失才程序绘制兜底。 */
+    private void registerTranslucentIcon() {
+        if (registerBuiltinIconFromResource(BUILTIN_TRANSLUCENT, "builtin_translucent.png")) {
+            return;
+        }
+        try {
+            int s = 128;
+            com.mojang.blaze3d.platform.NativeImage img =
+                    new com.mojang.blaze3d.platform.NativeImage(
+                            com.mojang.blaze3d.platform.NativeImage.Format.RGBA, s, s, false);
+            int cx = s / 2, cy = s / 2;
+            for (int y = 0; y < s; y++) {
+                for (int x = 0; x < s; x++) {
+                    double dx = x - cx, dy = y - cy;
+                    img.setPixelRGBA(x, y, translucentIconPixel(Math.sqrt(dx * dx + dy * dy)));
+                }
+            }
+            ResourceLocation id = Platform.id(EnchantedOutlines.MODID,
+                    "outlinepack_icon/" + BUILTIN_TRANSLUCENT);
+            this.minecraft.getTextureManager().register(id,
+                    new net.minecraft.client.renderer.texture.DynamicTexture(img));
+            this.iconTextures.add(id);
+            this.iconSizes.put(BUILTIN_TRANSLUCENT, new int[] {s, s});
+            this.translucentIconId = id;
+        } catch (Exception e) {
+            EnchantedOutlines.LOGGER.warn("[OutlinePackSelect] 内置半透明图标生成失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 半透明轮廓兜底图标单像素(ABGR 打包,与 export_builtin_pack_icons.py 的
+     * build_translucent_icon 逐像素同公式):r∈(30,60) 金色 #E0A54F 渐隐环
+     * (内 α=0.5 → 外 α=0.2);r≤30 暗内盘;其余暗底。
+     *
+     * @param dist 到图标中心的像素距离
+     * @return ABGR 打包像素
+     */
+    private static int translucentIconPixel(double dist) {
+        if (dist > 30.0 && dist < 60.0) {
+            int alpha = (int) Math.round(255.0 * (0.5 - 0.3 * (dist - 30.0) / 30.0));
+            return (alpha << 24) | (0x4F << 16) | (0xA5 << 8) | 0xE0;
+        }
+        if (dist <= 30.0) {
+            return 0xFF1C212B;
+        }
+        return 0xFF0A0D12;
     }
 
     /** 内置 RPG 虹灯包图标:优先打包资源 PNG,资源缺失才程序绘制兜底。 */
@@ -305,7 +367,7 @@ public class OutlinePackSelectScreen extends Screen {
                         image.getWidth(), image.getHeight(), false);
         for (int y = 0; y < image.getHeight(); y++) {
             for (int x = 0; x < image.getWidth(); x++) {
-                nativeImage.setPixelRGBA(x, y, image.getRGB(x, y));
+                nativeImage.setPixelRGBA(x, y, argbToAbgr(image.getRGB(x, y)));
             }
         }
         ResourceLocation id = Platform.id(EnchantedOutlines.MODID, "outlinepack_icon/" + name);
@@ -316,7 +378,20 @@ public class OutlinePackSelectScreen extends Screen {
             this.builtinIconId = id;
         } else if (BUILTIN_RAINBOW.equals(name)) {
             this.rainbowIconId = id;
+        } else if (BUILTIN_TRANSLUCENT.equals(name)) {
+            this.translucentIconId = id;
         }
+    }
+
+    /**
+     * ARGB(ImageIO getRGB) → ABGR(NativeImage.setPixelRGBA 口径)通道转换。
+     * 直接把 getRGB 传给 setPixelRGBA 会红蓝互换(与 AGENTS.md 3.5 事故 B 同源),2027-01-02 修复。
+     *
+     * @param argb ARGB 打包值(0xAARRGGBB)
+     * @return ABGR 打包值(0xAABBGGRR)
+     */
+    private static int argbToAbgr(int argb) {
+        return (argb & 0xFF000000) | ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF);
     }
 
     /**
@@ -348,7 +423,7 @@ public class OutlinePackSelectScreen extends Screen {
                     new com.mojang.blaze3d.platform.NativeImage(com.mojang.blaze3d.platform.NativeImage.Format.RGBA, image.getWidth(), image.getHeight(), false);
             for (int y = 0; y < image.getHeight(); y++) {
                 for (int x = 0; x < image.getWidth(); x++) {
-                    nativeImage.setPixelRGBA(x, y, image.getRGB(x, y));
+                    nativeImage.setPixelRGBA(x, y, argbToAbgr(image.getRGB(x, y)));
                 }
             }
             this.minecraft.getTextureManager().register(id, new DynamicTexture(nativeImage));
@@ -372,6 +447,7 @@ public class OutlinePackSelectScreen extends Screen {
         this.iconIds.clear();
         this.builtinIconId = null;
         this.rainbowIconId = null;
+        this.translucentIconId = null;
     }
 
     @Override
@@ -402,9 +478,29 @@ public class OutlinePackSelectScreen extends Screen {
         return (this.width - gridWidth()) / 2;
     }
 
-    /** 内置展柜卡宽(两张并排)。 */
+    /** 内置展柜卡宽(三张并排)。 */
     private int builtinCardWidth() {
-        return (gridWidth() - CARD_GAP) / 2;
+        return (gridWidth() - (BUILTIN_COUNT - 1) * CARD_GAP) / BUILTIN_COUNT;
+    }
+
+    /** 第 i 张内置卡的屏幕 x。 */
+    private int builtinCardX(int i) {
+        return gridLeft() + i * (builtinCardWidth() + CARD_GAP);
+    }
+
+    /** 内置区命中判定:返回卡片下标;未命中返回 -1。 */
+    private int builtinCardAt(double mx, double my) {
+        if (my < BUILTIN_TOP || my >= builtinBottom()) {
+            return -1;
+        }
+        int bw = builtinCardWidth();
+        for (int i = 0; i < BUILTIN_COUNT && i < this.cards.size(); i++) {
+            int x = builtinCardX(i);
+            if (mx >= x && mx < x + bw) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private int builtinBottom() {
@@ -429,9 +525,9 @@ public class OutlinePackSelectScreen extends Screen {
         return (gridWidth() - (extCols() - 1) * CARD_GAP) / extCols();
     }
 
-    /** 外部包数量(卡列表前两张为内置)。 */
+    /** 外部包数量(卡列表前 {@link #BUILTIN_COUNT} 张为内置)。 */
     private int extCount() {
-        return Math.max(0, this.cards.size() - 2);
+        return Math.max(0, this.cards.size() - BUILTIN_COUNT);
     }
 
     private int extRowCount() {
@@ -499,26 +595,21 @@ public class OutlinePackSelectScreen extends Screen {
             }
             return true;
         }
-        // 内置展柜(两张大卡,固定不滚动)
-        int left = gridLeft();
-        int bw = builtinCardWidth();
-        if (mouseY >= BUILTIN_TOP && mouseY < builtinBottom()) {
-            for (int i = 0; i < 2 && i < this.cards.size(); i++) {
-                int x = left + i * (bw + CARD_GAP);
-                if (mouseX >= x && mouseX < x + bw) {
-                    selectCard(this.cards.get(i));
-                    return true;
-                }
-            }
+        // 内置展柜(三张单行卡,固定不滚动)
+        int builtinIndex = builtinCardAt(mouseX, mouseY);
+        if (builtinIndex >= 0) {
+            selectCard(this.cards.get(builtinIndex));
+            return true;
         }
         // 外部包列表(行主序:col + row*cols)
+        int left = gridLeft();
         if (mouseX >= left && mouseX < left + gridWidth() && mouseY >= extTop() && mouseY < extBottom()) {
             int cols = extCols();
             int rowW = extRowWidth();
             int col = (int) (mouseX - left) / (rowW + CARD_GAP);
             int row = (int) (mouseY - extTop() + this.scrollOffset) / (EXT_ROW_HEIGHT + CARD_GAP);
-            int index = 2 + row * cols + col;
-            if (col < cols && index >= 2 && index < this.cards.size()) {
+            int index = BUILTIN_COUNT + row * cols + col;
+            if (col < cols && index >= BUILTIN_COUNT && index < this.cards.size()) {
                 selectCard(this.cards.get(index));
                 return true;
             }
@@ -530,6 +621,7 @@ public class OutlinePackSelectScreen extends Screen {
     private static OutlinePackPreviewScreen.Kind toPreviewKind(Card card) {
         return switch (card.kind()) {
             case BUILTIN -> OutlinePackPreviewScreen.Kind.BUILTIN;
+            case TRANSLUCENT -> OutlinePackPreviewScreen.Kind.TRANSLUCENT;
             case RAINBOW -> OutlinePackPreviewScreen.Kind.RAINBOW;
             case EXTERNAL -> OutlinePackPreviewScreen.Kind.EXTERNAL;
         };
@@ -649,18 +741,28 @@ public class OutlinePackSelectScreen extends Screen {
         applyScrollInertia();
         this.previewRects.clear();
 
-        // 内置展柜(固定):两张大卡 = 程序化轮廓 / RPG 虹灯,图标优先 + 预览按钮
+        // 内置展柜(固定):三张单行卡 = 程序化轮廓 / 半透明轮廓 / RPG 虹灯
+        renderBuiltinGallery(gui, mouseX, mouseY);
+        // 极小窗口(外区高度 <= 0)跳过外部区绘制与 scissor,防反向裁剪/重叠按钮
+        if (extBottom() > extTop()) {
+            renderExternalArea(gui, mouseX, mouseY);
+        }
+    }
+
+    /** 内置展柜三张卡(单行,固定不滚动)。 */
+    private void renderBuiltinGallery(GuiGraphics gui, int mouseX, int mouseY) {
         int bw = builtinCardWidth();
-        for (int i = 0; i < 2 && i < this.cards.size(); i++) {
-            renderBuiltinCard(gui, this.cards.get(i), left + i * (bw + CARD_GAP), BUILTIN_TOP, bw,
+        for (int i = 0; i < BUILTIN_COUNT && i < this.cards.size(); i++) {
+            renderBuiltinCard(gui, this.cards.get(i), builtinCardX(i), BUILTIN_TOP, bw,
                     BUILTIN_CARD_HEIGHT, mouseX, mouseY, i);
         }
+    }
 
-        // 外部包区标签
+    /** 外部轮廓包区:标签 + 滚动列表(scissor) + 列表尾提示 + 滚动条。 */
+    private void renderExternalArea(GuiGraphics gui, int mouseX, int mouseY) {
+        int left = gridLeft();
         gui.drawString(this.font, Component.translatable(PREFIX + "external.label", extCount()),
                 left, builtinBottom() + 5, HINT);
-
-        // 外部包列表(滚动 + 裁剪)
         gui.enableScissor(left, extTop(), left + gridWidth(), extBottom());
         int cols = extCols();
         int rowW = extRowWidth();
@@ -668,7 +770,7 @@ public class OutlinePackSelectScreen extends Screen {
         int visibleRows = extViewportHeight() / (EXT_ROW_HEIGHT + CARD_GAP) + 1;
         for (int row = firstRow; row < Math.min(extRowCount(), firstRow + visibleRows); row++) {
             for (int col = 0; col < cols; col++) {
-                int index = 2 + row * cols + col;
+                int index = BUILTIN_COUNT + row * cols + col;
                 if (index >= this.cards.size()) {
                     break;
                 }
@@ -680,7 +782,6 @@ public class OutlinePackSelectScreen extends Screen {
                 renderExternalRow(gui, this.cards.get(index), x, y, rowW, EXT_ROW_HEIGHT, mouseX, mouseY, index);
             }
         }
-        // 列表尾提示
         int hintY = extTop() + extContentHeight() - this.scrollOffset;
         if (hintY < extBottom()) {
             gui.drawCenteredString(this.font,
@@ -688,7 +789,6 @@ public class OutlinePackSelectScreen extends Screen {
                     this.width / 2, hintY + 4, 0xFFFFFF);
         }
         gui.disableScissor();
-
         if (maxScroll() > 0) {
             int sx = scrollbarX();
             gui.fill(sx, extTop(), sx + 6, extBottom(), SCROLLBAR_TRACK);
@@ -701,6 +801,9 @@ public class OutlinePackSelectScreen extends Screen {
         if (BUILTIN_NAME.equals(this.working)) {
             return Component.translatable(PREFIX + "builtin.name");
         }
+        if (BUILTIN_TRANSLUCENT.equals(this.working)) {
+            return Component.translatable(PREFIX + "builtinTranslucent.name");
+        }
         if (BUILTIN_RAINBOW.equals(this.working)) {
             return Component.translatable(PREFIX + "builtinRainbow.name");
         }
@@ -708,8 +811,8 @@ public class OutlinePackSelectScreen extends Screen {
     }
 
     /**
-     * 内置大卡(图标优先,round 2):JAR 资源图标 64×64 左置(程序绘制兑底),
-     * 名称 + 描述右置,右上 mini「预览」按钮(实时预览已移至预览屏);
+     * 内置卡(单行三列紧凑竖排,2027-01-02):图标 40×40 左上、名称与描述在下方通栏
+     * (描述最多 2 行,超出省略号),右上 mini「预览」按钮(窄窗 cardW<96 时不绘制,防压住图标);
      * 选中 = 琥珀金描边 + 金字。
      */
     private void renderBuiltinCard(GuiGraphics gui, Card card, int x, int y, int cardW, int cardH,
@@ -718,10 +821,24 @@ public class OutlinePackSelectScreen extends Screen {
         boolean hovered = mouseX >= x && mouseX < x + cardW && mouseY >= y && mouseY < y + cardH;
         gui.fill(x, y, x + cardW, y + cardH, hovered || selected ? CARD_HOVER : PANEL);
         gui.renderOutline(x, y, cardW, cardH, selected ? ACCENT : PANEL_BORDER);
-        // 包图标 64×64 左置(内置卡 = JAR 资源图标/程序绘制兑底,评审 #4 kind 分流)
-        ResourceLocation icon = card.kind() == Kind.RAINBOW ? this.rainbowIconId : this.builtinIconId;
-        int iconX = x + 15;
-        int iconY = y + (cardH - BUILTIN_ICON) / 2;
+        drawBuiltinIcon(gui, card, x + 8, y + 8);
+        int textW = cardW - 16;
+        Component name = Component.translatable(builtinNameKey(card.kind()));
+        gui.drawString(this.font, this.font.plainSubstrByWidth(name.getString(), textW),
+                x + 8, y + 52, selected ? ACCENT : LABEL);
+        drawBuiltinDesc(gui, card.description(), x + 8, y + 66, textW);
+        if (cardW >= BUILTIN_PREVIEW_MIN_CARD_W) {
+            drawPreviewButton(gui, x + cardW - PREVIEW_BTN_W - 8, y + 6, cardIndex, mouseX, mouseY);
+        }
+    }
+
+    /** 内置卡图标(按 kind 分流:虹灯 / 半透明 / 程序化;缺纹理画占位块)。 */
+    private void drawBuiltinIcon(GuiGraphics gui, Card card, int iconX, int iconY) {
+        ResourceLocation icon = switch (card.kind()) {
+            case RAINBOW -> this.rainbowIconId;
+            case TRANSLUCENT -> this.translucentIconId;
+            default -> this.builtinIconId;
+        };
         if (icon != null) {
             int[] size = this.iconSizes.getOrDefault(card.name(), new int[] {128, 128});
             blitFullIcon(gui, icon, iconX, iconY, BUILTIN_ICON, size);
@@ -729,22 +846,26 @@ public class OutlinePackSelectScreen extends Screen {
             gui.fill(iconX, iconY, iconX + BUILTIN_ICON, iconY + BUILTIN_ICON, PANEL_BORDER);
             gui.drawCenteredString(this.font, "?", iconX + BUILTIN_ICON / 2, iconY + BUILTIN_ICON / 2 - 4, HINT);
         }
-        // 名称/描述右置(宽度避开右上 mini 预览按钮,修复长名重叠)
-        int nameX = iconX + BUILTIN_ICON + 12;
-        int nameW = cardW - (nameX - x) - PREVIEW_BTN_W - 12;
-        Component name = Component.translatable(card.kind() == Kind.RAINBOW
-                ? PREFIX + "builtinRainbow.name" : PREFIX + "builtin.name");
-        gui.drawString(this.font, this.font.plainSubstrByWidth(name.getString(), nameW),
-                nameX, y + 14, selected ? ACCENT : LABEL);
-        List<FormattedCharSequence> lines = this.font.split(FormattedText.of(card.description()), nameW);
-        int descY = y + 28;
-        for (int i = 0; i < Math.min(3, lines.size()); i++) {
-            gui.drawString(this.font, lines.get(i), nameX, descY + i * 10, HINT);
+    }
+
+    /** 内置卡名称翻译键。 */
+    private static String builtinNameKey(Kind kind) {
+        return switch (kind) {
+            case TRANSLUCENT -> PREFIX + "builtinTranslucent.name";
+            case RAINBOW -> PREFIX + "builtinRainbow.name";
+            default -> PREFIX + "builtin.name";
+        };
+    }
+
+    /** 内置卡描述:通栏最多 2 行,超出画省略号。 */
+    private void drawBuiltinDesc(GuiGraphics gui, String description, int x, int y, int width) {
+        List<FormattedCharSequence> lines = this.font.split(FormattedText.of(description), width);
+        for (int i = 0; i < Math.min(2, lines.size()); i++) {
+            gui.drawString(this.font, lines.get(i), x, y + i * 10, HINT);
         }
-        if (lines.size() > 3) {
-            gui.drawString(this.font, "…", nameX, descY + 3 * 10, HINT);
+        if (lines.size() > 2) {
+            gui.drawString(this.font, "…", x + width - 6, y + 20, HINT);
         }
-        drawPreviewButton(gui, x + cardW - PREVIEW_BTN_W - 8, y + 6, cardIndex, mouseX, mouseY);
     }
 
     /** mini「预览」按钮:绘制并登记命中矩形(评审 #2:click 时命中优先于选卡)。 */

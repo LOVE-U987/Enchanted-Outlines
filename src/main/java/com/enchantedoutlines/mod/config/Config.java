@@ -35,6 +35,9 @@ public final class Config {
     /** 内置轮廓包条目名:RPG 虹灯(动态彩虹描边)。 */
     public static final String BUILTIN_RPG_RAINBOW = "_builtin_rpg_rainbow";
 
+    /** 内置轮廓包条目名:半透明渐隐描边风格(剪影边缘半透明 -> 向物品内侧更透明)。 */
+    public static final String BUILTIN_TRANSLUCENT = "_builtin_translucent";
+
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
     // ==================== 通用 ====================
@@ -123,17 +126,20 @@ public final class Config {
             .defineInRange("mixStrength", 100.0, 0.0, 100.0);
 
     /**
-     * 描边不透明度百分比(10–100,默认 50 = 现行观感)。
+     * 描边不透明度百分比(10–100,默认 50)。
      * <p>
-     * 数值 = <b>内缘不透明度%</b>;外缘 = 值 × 0.4(默认 50 → 内缘 0.5/外缘 0.2,
-     * 与 v0.3.1 渐隐常量逐值等价)。展示框等硬切不透明路径(binaryAlpha)不受影响。
-     * 缓存同按 10% 量化进 ShapeKey。
+     * <b>仅在选中内置轮廓包「半透明轮廓」({@link #BUILTIN_TRANSLUCENT})时生效</b>;
+     * 其他任何条目(内置程序化轮廓 / RPG 虹灯 / 外部轮廓包 / 旧配置空值)描边为实心
+     * (贴图原 alpha,不乘系数不渐隐)。数值 = 剪影外沿不透明度%;向物品内侧渐隐到
+     * 该值 × 0.4(默认 50 → 外沿 0.5 / 内侧 0.2,与 1.0.1 渐隐常量逐值等价)。
+     * 展示框等硬切不透明路径(binaryAlpha)不受影响。缓存同按 10% 量化进 ShapeKey。
      */
     public static final ModConfigSpec.DoubleValue OUTLINE_OPACITY = BUILDER
-            .comment("Outline opacity percent (10-100, default 50 = current look).",
-                    "描边不透明度百分比(10-100,默认 50 = 现行观感):",
-                    "数值 = 内缘不透明度;外缘 = 值 x 0.4(保持现行 0.5/0.2 的内外比例)。",
-                    "100 = 内缘完全不透明;展示框等硬切路径不受影响。")
+            .comment("Outline opacity percent (10-100, default 50); only used by the built-in Translucent Outline pack.",
+                    "描边不透明度百分比(10-100,默认 50):",
+                    "仅在选中内置轮廓包「半透明轮廓」时生效:数值 = 剪影外沿不透明度,",
+                    "向物品内侧渐隐到 该值 x 0.4(默认 50 -> 外沿 50% / 内侧 20%)。",
+                    "其他轮廓包(程序化轮廓/RPG 虹灯/外部包)描边恒为实心,本项不生效。")
             .defineInRange("outlineOpacity", 50.0, 10.0, 100.0);
 
     /**
@@ -169,6 +175,22 @@ public final class Config {
                     "true = 纯色描边按物品贴图平均亮度压暗 (暗色物品的描边显著变暗，亮色物品基本不变),色相不变;",
                     "false = 纯色描边保持原始亮度。")
             .define("outlineExposureReduce", true);
+
+    /**
+     * 光影兼容通道的描边发光强度 (0.1..1.0，默认 1.0)。
+     * <p>
+     * 仅光影兼容的<b>世界自发光通道</b>生效 ({@code needVanillaShaderFallback()} 且
+     * {@link #IRIS_EMISSIVE_FALLBACK} 开启，非 GUI)：顶点色 RGB 乘以该系数 (alpha 不变
+     * → 色相与透明度不变)。Iris 把 emissive 通道映射到光影包的发光程序 → 光影包按像素
+     * 亮度叠加泛光/曝光，亮色描边在明亮场景下过曝；降低该值等比压暗发光、抑制泛光。
+     * 1.0 = 原样 (不改变现有观感)。
+     */
+    public static final ModConfigSpec.DoubleValue OUTLINE_GLOW_STRENGTH = BUILDER
+            .comment("Outline glow strength under shaders (0.1-1.0, default 1.0).",
+                    "光影兼容的自发光通道下描边的发光强度 (0.1-1.0，默认 1.0):",
+                    "光影包会对自发光通道叠加泛光/曝光，描边过曝刺眼时调低此值 (等比压暗，色相不变)；",
+                    "1.0 = 原样 (不改变观感)。仅光影兼容的世界描边通道生效，GUI 与无光影不受影响。")
+            .defineInRange("outlineGlowStrength", 1.0, 0.1, 1.0);
 
     /**
      * 光影兼容通道是否使用 {@code entity_translucent_emissive}（亮光/泛光，0.3.0 观感，默认 true）。
@@ -526,7 +548,8 @@ public final class Config {
                 continue;
             }
             // 内置包条目不是外部文件夹,不入外部包列表(避免被当成可注入的包)
-            if (BUILTIN_PROCEDURAL.equals(name) || LEGACY_BUILTIN_PPR.equals(name) || BUILTIN_RPG_RAINBOW.equals(name)) {
+            if (BUILTIN_PROCEDURAL.equals(name) || LEGACY_BUILTIN_PPR.equals(name)
+                    || BUILTIN_RPG_RAINBOW.equals(name) || BUILTIN_TRANSLUCENT.equals(name)) {
                 continue;
             }
             if (!out.contains(name)) {
@@ -541,7 +564,8 @@ public final class Config {
      * <p>
      * 取值域:
      * <ul>
-     *   <li>{@link #BUILTIN_PROCEDURAL} —— 内置程序化轮廓算法(默认,无外部包覆盖);</li>
+     *   <li>{@link #BUILTIN_PROCEDURAL} —— 内置程序化轮廓算法(默认,实心描边);</li>
+     *   <li>{@link #BUILTIN_TRANSLUCENT} —— 内置半透明轮廓(半透明渐隐描边风格);</li>
      *   <li>{@link #BUILTIN_RPG_RAINBOW} —— 内置 RPG 虹灯算法;</li>
      *   <li>其他 —— outlinepacks/ 内的文件夹名(外部轮廓包)。</li>
      * </ul>
@@ -584,6 +608,18 @@ public final class Config {
             return ENABLE_RPG_RAINBOW.get();
         }
         return BUILTIN_RPG_RAINBOW.equals(outlinePackEntry());
+    }
+
+    /**
+     * 半透明渐隐描边风格是否生效(内置轮廓包「半透明轮廓」)。
+     * <p>
+     * 仅选中 {@link #BUILTIN_TRANSLUCENT} 时生效;其余条目(内置程序化轮廓 / 内置虹灯 /
+     * 外部轮廓包 / 旧配置空值)描边为实心(贴图原 alpha,不乘系数不渐隐)。
+     *
+     * @return true = 描边走半透明渐隐烘焙(消费 {@link #OUTLINE_OPACITY})
+     */
+    public static boolean translucentModeActive() {
+        return BUILTIN_TRANSLUCENT.equals(outlinePackEntry());
     }
 
     /**

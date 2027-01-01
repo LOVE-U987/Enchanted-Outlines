@@ -87,7 +87,7 @@ final class LionfishOutline {
                 return false;
             }
             renderer.setOutlineAlphaBoost(2.0f);
-            int packedColor = 0xFF000000 | (color & 0xFFFFFF);
+            int packedColor = renderer.glowTinted(0xFF000000 | (color & 0xFFFFFF));
             // 顶点外扩距离(模型单位):位移固定 → 等厚贴身,端部不膨胀
             float offset = thickness * OutlineRenderer.THICKNESS_SCALE
                     * OutlineRenderer.bewlrInflatePerThickness();
@@ -183,6 +183,7 @@ final class LionfishOutline {
      * 渲染单个 Lionfish cube 的描边:24 个 quad 顶点(6 面 × 4)逐一沿<b>聚合顶点
      * 法线</b>外扩 offset 后,经当前 PoseStack 矩阵变换写入描边 buffer。
      * 静态几何(坐标/UV/法线)由 {@link #lionfishCubeCache} 缓存,此处零反射。
+     * 3D 描边壳面剔除(2027-01-02):逐面判定朝向相机,背向/朝内面不发射。
      */
     private boolean renderLionfishCube(PoseStack pose, Object cube, VertexConsumer consumer,
                                        int packedColor, float offset) {
@@ -196,16 +197,79 @@ final class LionfishOutline {
         }
         Matrix4f poseMatrix = pose.last().pose();
         Vector3f tmp = new Vector3f(); // 复用,避免每顶点分配
-        for (int i = 0; i < ExpandedLionfishCube.QUAD_VERTICES; i++) {
-            Vector3f p = poseMatrix.transformPosition(
-                    ec.x[i] + ec.nx[i] * offset,
-                    ec.y[i] + ec.ny[i] * offset,
-                    ec.z[i] + ec.nz[i] * offset, tmp);
-            consumer.addVertex(p.x(), p.y(), p.z(), packedColor,
-                    ec.u[i], ec.v[i], OverlayTexture.NO_OVERLAY, OutlineRenderer.FULL_BRIGHT,
-                    ec.nx[i], ec.ny[i], ec.nz[i]);
+        Vector3f tmpN = new Vector3f(); // 复用:渲染空间角点法线
+        boolean gui = renderer.isInGuiRender();
+        for (int f = 0; f < ExpandedLionfishCube.QUAD_VERTICES; f += 4) {
+            if (!lionfishFaceFacing(pose, ec, f, offset, gui, tmp, tmpN)) {
+                continue;
+            }
+            for (int i = f; i < f + 4; i++) {
+                Vector3f p = poseMatrix.transformPosition(
+                        ec.x[i] + ec.nx[i] * offset,
+                        ec.y[i] + ec.ny[i] * offset,
+                        ec.z[i] + ec.nz[i] * offset, tmp);
+                consumer.addVertex(p.x(), p.y(), p.z(), packedColor,
+                        ec.u[i], ec.v[i], OverlayTexture.NO_OVERLAY, OutlineRenderer.FULL_BRIGHT,
+                        ec.nx[i], ec.ny[i], ec.nz[i]);
+            }
         }
         return true;
+    }
+
+    /**
+     * Lionfish cube 单面(base 起 4 个顶点)的朝向判定(3D 描边壳面剔除)。
+     * 外扩后 4 顶点变换位置求几何法线,以 4 个角点法线(法线矩阵变换后)之和定向得外法线,
+     * 面中心 = 4 顶点均值;统一委托 {@link OutlineRenderer#isFacingCamera}。
+     *
+     * @param pose   cube 所在 PoseStack(渲染空间)
+     * @param ec     外扩后的静态 cube 几何
+     * @param base   面在 24 顶点数组中的起点
+     * @param offset 外扩距离
+     * @param gui    true = GUI 正交空间
+     * @param tmp    复用:变换后位置
+     * @param tmpN   复用:变换后法线
+     * @return true = 朝向相机,应发射
+     */
+    private static boolean lionfishFaceFacing(PoseStack pose, ExpandedLionfishCube ec, int base,
+                                              float offset, boolean gui, Vector3f tmp, Vector3f tmpN) {
+        Matrix4f poseMatrix = pose.last().pose();
+        float x0 = 0f, y0 = 0f, z0 = 0f;
+        float x1 = 0f, y1 = 0f, z1 = 0f;
+        float x2 = 0f, y2 = 0f, z2 = 0f;
+        float cx = 0f, cy = 0f, cz = 0f;
+        float sx = 0f, sy = 0f, sz = 0f;
+        for (int i = 0; i < 4; i++) {
+            int idx = base + i;
+            Vector3f p = poseMatrix.transformPosition(
+                    ec.x[idx] + ec.nx[idx] * offset,
+                    ec.y[idx] + ec.ny[idx] * offset,
+                    ec.z[idx] + ec.nz[idx] * offset, tmp);
+            if (i == 0) {
+                x0 = p.x(); y0 = p.y(); z0 = p.z();
+            } else if (i == 1) {
+                x1 = p.x(); y1 = p.y(); z1 = p.z();
+            } else if (i == 2) {
+                x2 = p.x(); y2 = p.y(); z2 = p.z();
+            }
+            cx += p.x();
+            cy += p.y();
+            cz += p.z();
+            pose.last().transformNormal(ec.nx[idx], ec.ny[idx], ec.nz[idx], tmpN);
+            sx += tmpN.x();
+            sy += tmpN.y();
+            sz += tmpN.z();
+        }
+        float ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+        float bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+        float gx = ay * bz - az * by;
+        float gy = az * bx - ax * bz;
+        float gz = ax * by - ay * bx;
+        if (gx * sx + gy * sy + gz * sz < 0f) {
+            gx = -gx;
+            gy = -gy;
+            gz = -gz;
+        }
+        return OutlineRenderer.isFacingCamera(gx, gy, gz, cx * 0.25f, cy * 0.25f, cz * 0.25f, gui);
     }
 
     /**

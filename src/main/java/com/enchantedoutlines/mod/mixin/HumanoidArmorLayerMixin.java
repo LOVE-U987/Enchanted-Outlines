@@ -110,6 +110,8 @@ public abstract class HumanoidArmorLayerMixin {
                                                 float limbSwing, float limbSwingAmount, float partialTick,
                                                 float ageInTicks, float netHeadYaw, float headPitch,
                                                 CallbackInfo ci) {
+        // 重置两遍法状态(上一次异常中途退出时不能残留待补写记录)
+        OutlineRenderer.INSTANCE.cancelArmorSeal();
         if (!Config.ENABLE.get()) {
             return;
         }
@@ -208,6 +210,29 @@ public abstract class HumanoidArmorLayerMixin {
             // finally 强制 flush(空批 no-op),保证描边批次绝不跨渲染阶段滞留。
             OutlineRenderer.INSTANCE.flushOutlineBatch();
             OutlineRenderer.clearOutlinedItem();
+        }
+    }
+
+    /**
+     * 盔甲描边第二遍:本体渲染完成后只写深度(两遍法,2027-01-02)。
+     * <p>
+     * 第一遍(HEAD)只写颜色不写深度 → 本体后画直接把内部零厚度薄板的缝合边全部
+     * 覆盖掉(只剩整体 2D 剪影);本遍(RETURN)把第一遍记录的背面壳顶点回放给
+     * 只写深度的 RenderType → 只给可见的外轮廓环补深度,供后续水面/云层/光影
+     * 合成正确遮挡。未走两遍法或早退时 pending=false,本方法空操作。
+     */
+    @Inject(method = "renderArmorPiece(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/EquipmentSlot;ILnet/minecraft/client/model/HumanoidModel;FFFFFF)V",
+            at = @At("RETURN"))
+    private void enchantedoutlines$armorOutlineDepthSeal(PoseStack pose, MultiBufferSource buffers,
+                                                         LivingEntity entity, EquipmentSlot slot, int light,
+                                                         HumanoidModel<?> armorModel,
+                                                         float limbSwing, float limbSwingAmount,
+                                                         float partialTick, float ageInTicks,
+                                                         float netHeadYaw, float headPitch, CallbackInfo ci) {
+        try {
+            OutlineRenderer.INSTANCE.sealArmorOutlineDepth(buffers);
+        } catch (Throwable ignored) {
+            // 深度补写是附加效果,失败不影响本体渲染
         }
     }
 
